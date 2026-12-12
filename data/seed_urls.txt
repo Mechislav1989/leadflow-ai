@@ -1,0 +1,28 @@
+# LeadFlow AI — seed URLs (проверены живым запросом 2026-12-10)
+# Один URL на строку; '#' — комментарий; дубликаты домена отбрасываются.
+# Состав: украинские Shopify-магазины + один польский WooCommerce + бренд
+# на самописной платформе + example.com (намеренно «не магазин» — покажет
+# ветку not_qualified).
+
+# --- Shopify, небольшие магазины UA ---
+https://hrushenka.com
+https://rosabella.ua
+https://nitka.ua
+https://atomic-shop.ua
+https://leglo.ua
+https://evie.ua
+https://speakua-merch.com
+
+# --- Shopify, бренды UA/international ---
+https://anoeses.com
+https://u-r-so.com
+https://ssur.com
+
+# --- WooCommerce, Польша ---
+https://panoptyk.pl
+
+# --- Самописная платформа (ветка custom) ---
+https://rbtnk.com
+
+# --- Не магазин: должен уйти в not_qualified ---
+https://example.com

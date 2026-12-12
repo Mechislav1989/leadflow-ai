@@ -118,3 +118,9 @@ backup/
 docker-compose/docker-compose.dev.yml
 .dockerignore
 arch.txt
+
+.agent/
+tasks/
+AGENTS.md
+README copy.md
+.gitignore
