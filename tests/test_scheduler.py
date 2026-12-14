@@ -5,7 +5,7 @@ from __future__ import annotations
 from src.pipeline.orchestrator import PipelineOrchestrator
 from src.scheduler import build_scheduler
 
-from tests.conftest import FakeCRM, FakeQualifier, FakeRepo
+from tests.conftest import FakeCRM, FakeOutreach, FakeQualifier, FakeRepo
 
 
 def test_build_scheduler_registers_daily_job() -> None:
@@ -19,6 +19,7 @@ def test_build_scheduler_registers_daily_job() -> None:
         repo=repo,
         crm=FakeCRM(),
         crm_backend="fake",
+        outreach=FakeOutreach(),
     )
     scheduler = build_scheduler(orchestrator, cron="0 6 * * *", limit=10)
     job = scheduler.get_job("daily_pipeline")

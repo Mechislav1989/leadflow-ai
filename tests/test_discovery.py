@@ -1,4 +1,4 @@
-"""Discovery tests: seeds loading, dedup, DuckDuckGo parsing."""
+"""Discovery tests: seeds loading, multi-query search, aggregation, dedup."""
 
 from __future__ import annotations
 
@@ -11,8 +11,9 @@ import respx
 from src.contracts import Candidate, DiscoverySource
 from src.discovery.search import DuckDuckGoSearch, extract_real_url
 from src.discovery.seeds import load_seeds
-from src.discovery.service import SeedDiscovery
+from src.discovery.service import MultiSourceDiscovery
 from src.exceptions import DiscoveryError
+from src.resilience import RetryPolicy
 
 from tests.conftest import make_candidate, read_fixture
 
@@ -51,33 +52,52 @@ class TestLoadSeeds:
             load_seeds(path)
 
 
-class TestSeedDiscovery:
+class TestMultiSourceDiscovery:
     async def test_limit_applies(self, tmp_path: Path) -> None:
         path = _write_seeds(tmp_path, "https://a.com\nhttps://b.com\nhttps://c.com\n")
-        discovery = SeedDiscovery(path)
+        discovery = MultiSourceDiscovery(path)
         candidates = await discovery.discover(2)
         assert len(candidates) == 2
 
     @respx.mock
-    async def test_search_results_merged_and_deduped(
+    async def test_search_results_come_first_and_are_deduped(
         self, tmp_path: Path, http_client: httpx.AsyncClient
     ) -> None:
-        path = _write_seeds(tmp_path, "https://shop-x.example.com\n")
+        # shop-x is both in seeds and search results -> kept once, as SEARCH
+        path = _write_seeds(tmp_path, "https://shop-x.example.com\nhttps://seed-only.com\n")
         respx_mock = respx.get(url__startswith="https://html.duckduckgo.com").mock(
             return_value=httpx.Response(200, text=read_fixture("ddg.html"))
         )
-        search = DuckDuckGoSearch(http_client, "test query", min_interval_seconds=0)
-        discovery = SeedDiscovery(path, search=search)
+        search = DuckDuckGoSearch(http_client, ["test query"], min_interval_seconds=0)
+        discovery = MultiSourceDiscovery(path, search=search)
         candidates = await discovery.discover(10)
         assert respx_mock.called
-        # shop-x comes from seeds, search adds shop-y; junk links are dropped
-        assert sorted(c.domain for c in candidates) == [
-            "shop-x.example.com",
-            "shop-y.example.com",
-        ]
-        assert candidates[1].discovered_via is DiscoverySource.SEARCH
+        # search results first (shop-x as search), seeds fill the rest
+        domains = [c.domain for c in candidates]
+        assert sorted(domains) == ["seed-only.com", "shop-x.example.com", "shop-y.example.com"]
+        assert domains[0] == "shop-x.example.com"
+        assert candidates[0].discovered_via is DiscoverySource.SEARCH
+        assert candidates[0].source_query == "test query"
 
-    async def test_search_failure_does_not_break_discovery(
+    async def test_missing_seeds_file_is_tolerated_with_search(
+        self, tmp_path: Path, http_client: httpx.AsyncClient
+    ) -> None:
+        class FakeSearch:
+            async def search(self, limit: int) -> list[Candidate]:
+                return [make_candidate("https://search-found.com")]
+
+        discovery = MultiSourceDiscovery(str(tmp_path / "nope.txt"), search=FakeSearch())  # type: ignore[arg-type]
+        candidates = await discovery.discover(5)
+        assert [c.domain for c in candidates] == ["search-found.com"]
+
+    async def test_no_sources_at_all_raises(
+        self, tmp_path: Path, http_client: httpx.AsyncClient
+    ) -> None:
+        discovery = MultiSourceDiscovery(str(tmp_path / "nope.txt"))
+        with pytest.raises(DiscoveryError, match="no candidates"):
+            await discovery.discover(5)
+
+    async def test_search_failure_falls_back_to_seeds(
         self, tmp_path: Path, http_client: httpx.AsyncClient
     ) -> None:
         path = _write_seeds(tmp_path, "https://a.com\n")
@@ -86,9 +106,86 @@ class TestSeedDiscovery:
             async def search(self, limit: int) -> list[Candidate]:
                 raise DiscoveryError("boom")
 
-        discovery = SeedDiscovery(path, search=FailingSearch(http_client, "q"))
+        discovery = MultiSourceDiscovery(path, search=FailingSearch(http_client, ["q"]))
         candidates = await discovery.discover(5)
         assert [c.domain for c in candidates] == ["a.com"]
+
+
+_FAST_RETRY = RetryPolicy(attempts=3, initial_wait=0.0, max_wait=0.0)
+
+
+class TestDuckDuckGoSearch:
+    @respx.mock
+    async def test_stops_early_when_limit_reached(self, http_client: httpx.AsyncClient) -> None:
+        route = respx.get(url__startswith="https://html.duckduckgo.com").mock(
+            return_value=httpx.Response(200, text=read_fixture("ddg.html"))
+        )
+        search = DuckDuckGoSearch(http_client, ["query one", "query two"], min_interval_seconds=0)
+        candidates = await search.search(limit=1)
+        assert len(candidates) == 1
+        assert route.call_count == 1  # second query never needed
+
+    @respx.mock
+    async def test_second_query_used_when_first_page_insufficient(
+        self, http_client: httpx.AsyncClient
+    ) -> None:
+        route = respx.get(url__startswith="https://html.duckduckgo.com").mock(
+            return_value=httpx.Response(200, text=read_fixture("ddg.html"))
+        )
+        search = DuckDuckGoSearch(http_client, ["query one", "query two"], min_interval_seconds=0)
+        # the fixture has 2 unique domains per page; limit 3 forces the
+        # second query, but it returns the same domains -> deduped away
+        candidates = await search.search(limit=3)
+        assert len(candidates) == 2
+        assert route.call_count == 2
+        assert {c.source_query for c in candidates} == {"query one"}  # first finder wins
+
+    @respx.mock
+    async def test_one_failing_query_does_not_kill_others(
+        self, http_client: httpx.AsyncClient
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "q=fail" in str(request.url):
+                return httpx.Response(500)
+            return httpx.Response(200, text=read_fixture("ddg.html"))
+
+        respx.get(url__startswith="https://html.duckduckgo.com").mock(side_effect=handler)
+        search = DuckDuckGoSearch(
+            http_client, ["fail", "good"], min_interval_seconds=0, retry_policy=_FAST_RETRY
+        )
+        candidates = await search.search(limit=10)
+        assert [c.domain for c in candidates] == ["shop-x.example.com", "shop-y.example.com"]
+
+    @respx.mock
+    async def test_rate_limited_query_is_retried(self, http_client: httpx.AsyncClient) -> None:
+        # 429 (throttled) is transient: first attempt rejected, retry succeeds
+        route = respx.get(url__startswith="https://html.duckduckgo.com")
+        route.side_effect = [
+            httpx.Response(429),
+            httpx.Response(200, text=read_fixture("ddg.html")),
+        ]
+        search = DuckDuckGoSearch(
+            http_client, ["query"], min_interval_seconds=0, retry_policy=_FAST_RETRY
+        )
+        candidates = await search.search(limit=10)
+        assert route.call_count == 2
+        assert [c.domain for c in candidates] == ["shop-x.example.com", "shop-y.example.com"]
+
+    @respx.mock
+    async def test_persistent_500_exhausts_retries(self, http_client: httpx.AsyncClient) -> None:
+        route = respx.get(url__startswith="https://html.duckduckgo.com").mock(
+            return_value=httpx.Response(500)
+        )
+        search = DuckDuckGoSearch(
+            http_client, ["query"], min_interval_seconds=0, retry_policy=_FAST_RETRY
+        )
+        candidates = await search.search(limit=10)
+        assert candidates == []
+        assert route.call_count == 3  # attempts exhausted, no results
+
+    def test_empty_queries_rejected(self, http_client: httpx.AsyncClient) -> None:
+        with pytest.raises(DiscoveryError):
+            DuckDuckGoSearch(http_client, [])
 
 
 class TestExtractRealUrl:

@@ -12,17 +12,21 @@ def _make_soup(html: str) -> BeautifulSoup:
 
 
 def extract_name(html: str) -> str | None:
-    """Site name: ``<title>`` → ``<h1>`` → ``og:site_name`` → None."""
+    """Site name: ``og:site_name`` → ``<title>`` → ``<h1>`` → None.
+
+    ``og:site_name`` wins over ``<title>``: SEO titles are usually long
+    keyword strings, while site_name is the clean brand name.
+    """
     soup = _make_soup(html)
+    og = soup.find("meta", attrs={"property": "og:site_name"})
+    og_content = og.get("content") if og is not None else None
+    if isinstance(og_content, str) and og_content.strip():
+        return og_content.strip()[:200]
     if soup.title and soup.title.get_text(strip=True):
         return soup.title.get_text(strip=True)[:200]
     h1 = soup.find("h1")
     if h1 and h1.get_text(strip=True):
         return h1.get_text(strip=True)[:200]
-    og = soup.find("meta", attrs={"property": "og:site_name"})
-    og_content = og.get("content") if og is not None else None
-    if isinstance(og_content, str) and og_content.strip():
-        return og_content.strip()[:200]
     return None
 
 

@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from src.contracts import VerifiedLead
+from src.contracts import OutreachDraft, VerifiedLead
 
 
-def to_airtable_fields(lead: VerifiedLead) -> dict[str, Any]:
-    """Map a verified lead to Airtable columns (see README for table schema)."""
+def to_airtable_fields(lead: VerifiedLead, draft: OutreachDraft | None = None) -> dict[str, Any]:
+    """Map a verified lead (and its outreach draft) to Airtable columns."""
     q = lead.qualification
-    return {
+    fields: dict[str, Any] = {
         "Company": lead.company.name or lead.company.candidate.domain,
         "Domain": lead.company.candidate.domain,
         "Website": str(lead.company.candidate.url),
@@ -20,4 +20,13 @@ def to_airtable_fields(lead: VerifiedLead) -> dict[str, Any]:
         "Status": lead.status.value,
         "Evidence": " | ".join(item.claim for item in q.evidence)[:1000],
         "Missing Info": " | ".join(q.missing_information)[:1000],
+        "Source Query": lead.company.candidate.source_query or "",
+        "Draft By": "",
+        "Outreach Subject": "",
+        "Outreach Body": "",
     }
+    if draft is not None:
+        fields["Draft By"] = draft.generated_by
+        fields["Outreach Subject"] = draft.subject
+        fields["Outreach Body"] = draft.body
+    return fields

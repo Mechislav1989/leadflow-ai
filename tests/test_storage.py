@@ -59,3 +59,46 @@ class TestSqlLeadRepository:
         assert item.status is VerificationStatus.PASSED
         assert item.is_qualified is True
         assert item.name == "Test Shop"
+
+    async def test_list_unpushed_returns_only_qualified_passed(
+        self, session_factory: async_sessionmaker[AsyncSession]
+    ) -> None:
+        repo = SqlLeadRepository(session_factory)
+        await repo.save(make_verified_lead(domain="good.com"))  # qualified + passed
+        await repo.save(
+            make_verified_lead(domain="review.com", status=VerificationStatus.NEEDS_REVIEW)
+        )  # qualified but needs_review -> never pushed, not retryable
+        await repo.save(
+            make_verified_lead(
+                domain="weak.com",
+                qualification=make_verified_lead().qualification.model_copy(
+                    update={"is_qualified": False}
+                ),
+            )
+        )  # not qualified -> not retryable
+        pending = await repo.list_unpushed()
+        assert [lead.company.candidate.domain for lead in pending] == ["good.com"]
+
+    async def test_mark_crm_pushed_excludes_from_unpushed(
+        self, session_factory: async_sessionmaker[AsyncSession]
+    ) -> None:
+        repo = SqlLeadRepository(session_factory)
+        await repo.save(make_verified_lead(domain="good.com"))
+        await repo.mark_crm_pushed("good.com", "rec-123")
+        assert await repo.list_unpushed() == []
+        # a duplicate delivery attempt for the same domain is idempotent
+        await repo.mark_crm_pushed("good.com", "rec-456")
+
+    async def test_unpushed_roundtrip_restores_full_lead(
+        self, session_factory: async_sessionmaker[AsyncSession]
+    ) -> None:
+        repo = SqlLeadRepository(session_factory)
+        lead = make_verified_lead(domain="roundtrip.com")
+        await repo.save(lead)
+        pending = await repo.list_unpushed()
+        assert len(pending) == 1
+        restored = pending[0]
+        assert restored.company.candidate.domain == "roundtrip.com"
+        assert restored.company.platform.value == "shopify"
+        assert restored.qualification.score == 80
+        assert restored.status is VerificationStatus.PASSED

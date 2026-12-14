@@ -14,6 +14,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from src.api.schemas import LeadListResponse, RunRequest
 from src.config import Settings, get_settings
 from src.contracts import LeadRepository, VerificationStatus
+from src.exceptions import PipelineBusyError
 from src.logging_conf import get_logger, setup_logging
 from src.pipeline.orchestrator import PipelineOrchestrator, RunResult
 from src.runtime import LeadFlowRuntime
@@ -49,7 +50,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 scheduler.shutdown(wait=False)
             await runtime.close()
 
-    app = FastAPI(title="LeadFlow AI", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="LeadFlow AI", version="1.1.0", lifespan=lifespan)
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -58,11 +59,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/pipeline/run", response_model=RunResult)
     async def run_pipeline(request: Request, body: RunRequest) -> RunResult:
-        """Trigger one pipeline run."""
+        """Trigger one pipeline run (409 if a run is already in progress)."""
         orchestrator: PipelineOrchestrator | None = getattr(request.app.state, "orchestrator", None)
         if orchestrator is None:
             raise HTTPException(status_code=503, detail="runtime not initialized")
-        return await orchestrator.run(limit=body.limit, dry_run=body.dry_run)
+        try:
+            return await orchestrator.run(limit=body.limit, dry_run=body.dry_run)
+        except PipelineBusyError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
 
     @app.get("/leads", response_model=LeadListResponse)
     async def list_leads(

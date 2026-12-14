@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from src.contracts import VerifiedLead, utcnow
+from src.contracts import OutreachDraft, VerifiedLead, utcnow
 from src.crm.mapping import to_airtable_fields
 from src.exceptions import CRMError
 from src.logging_conf import get_logger
@@ -27,14 +27,14 @@ class LocalFileCRM:
         self._path = Path(path)
         self._lock = asyncio.Lock()
 
-    async def push(self, lead: VerifiedLead) -> str:
+    async def push(self, lead: VerifiedLead, draft: OutreachDraft | None = None) -> str:
         """Append one lead line; returns a synthetic record id."""
         domain = lead.company.candidate.domain
         record_id = f"local-{uuid4().hex[:12]}"
         entry: dict[str, Any] = {
             "record_id": record_id,
             "pushed_at": utcnow().isoformat(),
-            "fields": to_airtable_fields(lead),
+            "fields": to_airtable_fields(lead, draft),
         }
         try:
             async with self._lock:

@@ -24,6 +24,9 @@ class LeadRow(Base):
 
     ``seq`` is an autoincrement primary key giving a deterministic
     insert order (created_at has only second resolution on SQLite).
+    ``crm_record_id`` is the outbox marker: a qualified lead with a
+    NULL record id was saved but not yet delivered to the CRM and is
+    retried on the next run (ADR-006).
     """
 
     __tablename__ = "leads"
@@ -36,5 +39,7 @@ class LeadRow(Base):
     score: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(20))
     is_qualified: Mapped[bool] = mapped_column(Boolean)
+    crm_record_id: Mapped[str | None] = mapped_column(String(100), nullable=True, default=None)
+    crm_pushed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
     payload: Mapped[dict[str, object]] = mapped_column(JSONVariant)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

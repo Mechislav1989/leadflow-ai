@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
-from sqlalchemy import insert, select
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -54,6 +55,7 @@ class SqlLeadRepository:
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
+        self._lock = asyncio.Lock()
 
     async def save(self, lead: VerifiedLead) -> None:
         """Insert a lead; duplicate domains are silently skipped."""
@@ -64,26 +66,70 @@ class SqlLeadRepository:
             "score": lead.qualification.score,
             "status": lead.status.value,
             "is_qualified": lead.qualification.is_qualified,
+            "crm_record_id": None,
+            "crm_pushed_at": None,
             "payload": lead.model_dump(mode="json"),
         }
-        try:
-            async with self._session_factory() as session:
-                await session.execute(_insert_stmt(session, values))
-                await session.commit()
-        except IntegrityError:
-            # ON CONFLICT covers pg/sqlite; this is the belt-and-suspenders path
-            logger.info("lead_duplicate_skipped", extra={"domain": values["domain"]})
-        except Exception as e:
-            raise StorageError(f"failed to save lead {values['domain']}: {e}") from e
+        async with self._lock:
+            try:
+                async with self._session_factory() as session:
+                    await session.execute(_insert_stmt(session, values))
+                    await session.commit()
+            except IntegrityError:
+                # ON CONFLICT covers pg/sqlite; belt-and-suspenders path
+                logger.info("lead_duplicate_skipped", extra={"domain": values["domain"]})
+            except Exception as e:
+                raise StorageError(f"failed to save lead {values['domain']}: {e}") from e
 
     async def exists_by_domain(self, domain: str) -> bool:
         """True if a lead with this domain is already stored."""
-        try:
-            async with self._session_factory() as session:
-                result = await session.execute(select(LeadRow.id).where(LeadRow.domain == domain))
-                return result.scalar_one_or_none() is not None
-        except Exception as e:
-            raise StorageError(f"failed to check domain {domain}: {e}") from e
+        async with self._lock:
+            try:
+                async with self._session_factory() as session:
+                    result = await session.execute(
+                        select(LeadRow.id).where(LeadRow.domain == domain)
+                    )
+                    return result.scalar_one_or_none() is not None
+            except Exception as e:
+                raise StorageError(f"failed to check domain {domain}: {e}") from e
+
+    async def list_unpushed(self, limit: int = 50) -> list[VerifiedLead]:
+        """Qualified leads that were saved but never delivered to the CRM.
+
+        Outbox read side (ADR-006): the caller pushes these and marks
+        them via :meth:`mark_crm_pushed`.
+        """
+        stmt = (
+            select(LeadRow)
+            .where(
+                LeadRow.status == VerificationStatus.PASSED.value,
+                LeadRow.is_qualified.is_(True),
+                LeadRow.crm_record_id.is_(None),
+            )
+            .order_by(LeadRow.seq.asc())
+            .limit(limit)
+        )
+        async with self._lock:
+            try:
+                async with self._session_factory() as session:
+                    rows = (await session.execute(stmt)).scalars().all()
+            except Exception as e:
+                raise StorageError(f"failed to list unpushed leads: {e}") from e
+        return [VerifiedLead.model_validate(row.payload) for row in rows]
+
+    async def mark_crm_pushed(self, domain: str, record_id: str) -> None:
+        """Record the CRM record id — delivery complete, no more retries."""
+        async with self._lock:
+            try:
+                async with self._session_factory() as session:
+                    await session.execute(
+                        update(LeadRow)
+                        .where(LeadRow.domain == domain)
+                        .values(crm_record_id=record_id, crm_pushed_at=func.now())
+                    )
+                    await session.commit()
+            except Exception as e:
+                raise StorageError(f"failed to mark {domain} as pushed: {e}") from e
 
     async def list_recent(
         self, limit: int = 20, status: VerificationStatus | None = None

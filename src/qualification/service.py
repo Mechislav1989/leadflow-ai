@@ -16,6 +16,15 @@ logger = get_logger(__name__)
 
 _MAX_ATTEMPTS = 2
 _PROMPT_PATH = Path(__file__).parent / "prompt.txt"
+_DATA_OPEN = "<<<COMPANY_DATA"
+_DATA_CLOSE = "COMPANY_DATA>>>"
+
+
+def _sanitize(payload: str) -> str:
+    """Neutralize injected marker sequences inside untrusted company data."""
+    return payload.replace(_DATA_OPEN, "<<<[COMPANY_DATA]").replace(
+        _DATA_CLOSE, "[COMPANY_DATA]>>>"
+    )
 
 
 class LLMQualifier:
@@ -40,7 +49,8 @@ class LLMQualifier:
         """Return a validated qualification or raise QualificationError."""
         # replace(), not .format(): the prompt template contains literal
         # JSON braces that str.format() would treat as replacement fields
-        prompt = self._prompt_template.replace("{company_json}", company.model_dump_json(indent=2))
+        payload = _sanitize(company.model_dump_json(indent=2))
+        prompt = self._prompt_template.replace("{company_json}", payload)
         domain = company.candidate.domain
         last_error: Exception | None = None
 

@@ -16,17 +16,20 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.pool import StaticPool
 from src.contracts import (
     Candidate,
+    CatalogSizeSource,
     DiscoverySource,
     EnrichedCompany,
     EvidenceItem,
     LeadQualification,
     LeadSummary,
+    OutreachDraft,
     Platform,
     VerificationStatus,
     VerifiedLead,
     domain_from_url,
     utcnow,
 )
+from src.exceptions import CRMError, OutreachError
 from src.storage.models import Base
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -56,15 +59,30 @@ def make_enriched(
     catalog_size: int | None = 12,
     excerpt: str = "Delivery and shipping worldwide. Add to cart.",
     fetch_errors: list[str] | None = None,
+    has_ecommerce_signals: bool = True,
+    fetched_urls: list[str] | None = None,
+    catalog_source: CatalogSizeSource | None = None,
 ) -> EnrichedCompany:
-    """Build an EnrichedCompany with sensible defaults."""
+    """Build an EnrichedCompany with sensible defaults.
+
+    By default the company "was" fetched on its main page plus a
+    contact page, so verification rules that check fetched_urls pass.
+    """
+    active_candidate = candidate or make_candidate()
+    if fetched_urls is None:
+        base = str(active_candidate.url)
+        fetched_urls = [base, f"{base}/contact"]
     return EnrichedCompany(
-        candidate=candidate or make_candidate(),
+        candidate=active_candidate,
         name=name,
         platform=platform,
         has_contact_page=has_contact_page,
         has_chat_widget=has_chat_widget,
         estimated_catalog_size=catalog_size,
+        catalog_size_source=catalog_source
+        or (CatalogSizeSource.HOMEPAGE_LINKS if catalog_size is not None else None),
+        has_ecommerce_signals=has_ecommerce_signals,
+        fetched_urls=fetched_urls,
         raw_text_excerpt=excerpt,
         fetched_at=utcnow(),
         fetch_errors=fetch_errors or [],
@@ -139,24 +157,51 @@ class FakeQualifier:
         raise AssertionError(f"no result configured for {company.candidate.domain}")
 
 
+class FakeOutreach:
+    """OutreachWriter stub recording drafted domains."""
+
+    def __init__(self, fail_domains: set[str] | None = None) -> None:
+        self.fail_domains = fail_domains or set()
+        self.calls: list[str] = []
+
+    async def draft(self, lead: VerifiedLead) -> OutreachDraft:
+        """Return a canned draft (or raise for configured failures)."""
+        domain = lead.company.candidate.domain
+        self.calls.append(domain)
+        if domain in self.fail_domains:
+            raise OutreachError(f"outreach failed for {domain}")
+        return OutreachDraft(
+            subject=f"Automation idea for {lead.company.name or domain}",
+            body=f"Hi {lead.company.name or domain} team, ...",
+            generated_by="fake",
+        )
+
+
 class FakeCRM:
-    """CRM stub recording pushed domains."""
+    """CRM stub recording pushed domains and drafts."""
 
-    def __init__(self) -> None:
+    def __init__(self, fail_domains: set[str] | None = None) -> None:
         self.pushed: list[str] = []
+        self.drafts: dict[str, object] = {}
+        self.fail_domains = fail_domains or set()
 
-    async def push(self, lead: VerifiedLead) -> str:
+    async def push(self, lead: VerifiedLead, draft: OutreachDraft | None = None) -> str:
         """Record the lead and return a synthetic id."""
-        self.pushed.append(lead.company.candidate.domain)
+        domain = lead.company.candidate.domain
+        if domain in self.fail_domains:
+            raise CRMError(f"CRM push failed for {domain}")
+        self.pushed.append(domain)
+        self.drafts[domain] = draft
         return f"rec-{len(self.pushed)}"
 
 
 class FakeRepo:
-    """In-memory LeadRepository for unit tests."""
+    """In-memory LeadRepository for unit tests (with CRM outbox state)."""
 
     def __init__(self, existing_domains: set[str] | None = None) -> None:
         self.domains: set[str] = set(existing_domains or set())
         self.saved: list[VerifiedLead] = []
+        self.crm_record_ids: dict[str, str] = {}
 
     async def save(self, lead: VerifiedLead) -> None:
         """Store a lead in memory."""
@@ -166,6 +211,20 @@ class FakeRepo:
     async def exists_by_domain(self, domain: str) -> bool:
         """True if the domain was seen."""
         return domain in self.domains
+
+    async def list_unpushed(self, limit: int = 50) -> list[VerifiedLead]:
+        """Saved, qualified, passed leads without a CRM record id."""
+        return [
+            lead
+            for lead in self.saved
+            if lead.status is VerificationStatus.PASSED
+            and lead.qualification.is_qualified
+            and lead.company.candidate.domain not in self.crm_record_ids
+        ][:limit]
+
+    async def mark_crm_pushed(self, domain: str, record_id: str) -> None:
+        """Record delivery."""
+        self.crm_record_ids[domain] = record_id
 
     async def list_recent(
         self, limit: int = 20, status: VerificationStatus | None = None

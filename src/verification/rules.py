@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from urllib.parse import urlsplit
 
 from src.contracts import EnrichedCompany, LeadQualification
 
@@ -10,18 +11,15 @@ CheckResult = str | None  # None = passed, str = violation message
 Rule = Callable[[EnrichedCompany, LeadQualification], CheckResult]
 
 
-def rule_url_valid(company: EnrichedCompany, q: LeadQualification) -> CheckResult:
-    """Candidate URL must be present."""
-    if not str(company.candidate.url):
-        return "URL is empty"
-    return None
+def _normalized(text: str) -> str:
+    """Whitespace-squeezed, case-insensitive text for containment checks."""
+    return " ".join(text.split()).casefold()
 
 
-def rule_domain_present(company: EnrichedCompany, q: LeadQualification) -> CheckResult:
-    """Candidate domain must be present."""
-    if not company.candidate.domain:
-        return "Domain is empty"
-    return None
+def _url_key(url: str) -> str:
+    """scheme://host/path (query string ignored) for URL comparison."""
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}{parts.path}".rstrip("/")
 
 
 def rule_name_present(company: EnrichedCompany, q: LeadQualification) -> CheckResult:
@@ -38,19 +36,21 @@ def rule_evidence_present(company: EnrichedCompany, q: LeadQualification) -> Che
     return None
 
 
-def rule_evidence_host(company: EnrichedCompany, q: LeadQualification) -> CheckResult:
-    """Every evidence item must have a host in its source URL."""
-    for item in q.evidence:
-        host = (item.source_url.host or "").lower()
-        if not host:
-            return f"Evidence has no host: {item.claim}"
-    return None
-
-
 def rule_score_range(company: EnrichedCompany, q: LeadQualification) -> CheckResult:
     """Score must fit 0..100."""
     if not 0 <= q.score <= 100:
         return f"Score out of range: {q.score}"
+    return None
+
+
+def rule_evidence_source_fetched(company: EnrichedCompany, q: LeadQualification) -> CheckResult:
+    """Every evidence URL must be a page that was actually downloaded."""
+    fetched = {_url_key(str(url)) for url in company.fetched_urls}
+    if not fetched:
+        return "No pages were fetched for this candidate"
+    for item in q.evidence:
+        if _url_key(str(item.source_url)) not in fetched:
+            return f"Evidence cites a page that was never fetched: {item.source_url}"
     return None
 
 
@@ -71,27 +71,26 @@ def rule_too_much_missing_info(company: EnrichedCompany, q: LeadQualification) -
     return None
 
 
-def rule_evidence_foreign_domain(company: EnrichedCompany, q: LeadQualification) -> CheckResult:
-    """Evidence citing another domain deserves a human look."""
-    company_host = (company.candidate.url.host or "").lower().removeprefix("www.")
+def rule_evidence_excerpt_in_corpus(company: EnrichedCompany, q: LeadQualification) -> CheckResult:
+    """An evidence excerpt must appear verbatim in the fetched text."""
+    corpus = _normalized(company.raw_text_excerpt)
     for item in q.evidence:
-        host = (item.source_url.host or "").lower().removeprefix("www.")
-        if host and host != company_host:
-            return f"Evidence cites foreign domain: {host}"
+        if item.excerpt is None:
+            continue
+        if _normalized(item.excerpt) not in corpus:
+            return f"Evidence excerpt not found in fetched text: {item.excerpt[:60]!r}"
     return None
 
 
 HARD_RULES: list[Rule] = [
-    rule_url_valid,
-    rule_domain_present,
     rule_name_present,
     rule_evidence_present,
-    rule_evidence_host,
     rule_score_range,
+    rule_evidence_source_fetched,
 ]
 
 SOFT_RULES: list[Rule] = [
     rule_low_score_high_confidence,
     rule_too_much_missing_info,
-    rule_evidence_foreign_domain,
+    rule_evidence_excerpt_in_corpus,
 ]

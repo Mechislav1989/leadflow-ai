@@ -17,6 +17,14 @@ logger = get_logger(__name__)
 USER_AGENT = "Mozilla/5.0 (compatible; LeadFlowAI/1.0)"
 
 
+def _openrouter_headers(settings: Settings) -> dict[str, str]:
+    """Attribution headers recommended by OpenRouter (X-Title, HTTP-Referer)."""
+    headers = {"X-Title": settings.openrouter_app_title}
+    if settings.openrouter_app_url:
+        headers["HTTP-Referer"] = settings.openrouter_app_url
+    return headers
+
+
 class LeadFlowRuntime:
     """Owns the httpx client, DB engine, LLM client and the orchestrator.
 
@@ -33,8 +41,10 @@ class LeadFlowRuntime:
             follow_redirects=True,
         )
         self.llm_client = openai.AsyncOpenAI(
-            api_key=settings.openai_api_key or "not-set",
-            base_url=settings.openai_base_url,
+            api_key=settings.openrouter_api_key or "not-set",
+            base_url=settings.openrouter_base_url,
+            max_retries=0,
+            default_headers=_openrouter_headers(settings),
         )
         self.engine: AsyncEngine = build_engine(settings.database_url)
         self.session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(

@@ -5,7 +5,7 @@ from __future__ import annotations
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from src.exceptions import LeadFlowError
+from src.exceptions import LeadFlowError, PipelineBusyError
 from src.logging_conf import get_logger
 from src.pipeline.orchestrator import PipelineOrchestrator
 
@@ -17,6 +17,9 @@ async def _run_scheduled(orchestrator: PipelineOrchestrator, limit: int) -> None
     try:
         result = await orchestrator.run(limit=limit)
         logger.info("scheduled_run_done", extra={"run_id": result.run_id})
+    except PipelineBusyError:
+        # a manual run is in progress — skip this tick, the lock protects us
+        logger.warning("scheduled_run_skipped_busy")
     except LeadFlowError as e:
         logger.error("scheduled_run_failed", extra={"err": str(e)})
 

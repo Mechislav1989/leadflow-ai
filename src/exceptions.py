@@ -7,8 +7,12 @@ class LeadFlowError(Exception):
     """Base class for all LeadFlow errors."""
 
 
+class PipelineBusyError(LeadFlowError):
+    """Another pipeline run is already in progress (single-run lock)."""
+
+
 class ConfigError(LeadFlowError):
-    """Invalid configuration (e.g. LLM_PROVIDER=openai without a key)."""
+    """Invalid configuration (e.g. LLM_PROVIDER=openrouter without a key)."""
 
 
 class DiscoveryError(LeadFlowError):
@@ -21,6 +25,10 @@ class EnrichmentError(LeadFlowError):
 
 class QualificationError(LeadFlowError):
     """Qualifier returned invalid output after retries."""
+
+
+class OutreachError(LeadFlowError):
+    """Outreach draft generation failed after retries."""
 
 
 class VerificationError(LeadFlowError):

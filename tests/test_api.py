@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from src.api.main import create_app
 from src.config import Settings
-from src.contracts import LeadSummary, Platform, VerificationStatus, utcnow
+from src.exceptions import PipelineBusyError
 from src.pipeline.orchestrator import RunResult
 from starlette.testclient import TestClient
 
@@ -17,13 +17,16 @@ from tests.conftest import FakeRepo, make_verified_lead
 class FakeOrchestrator:
     """Orchestrator stub for endpoint tests."""
 
-    def __init__(self, result: RunResult) -> None:
+    def __init__(self, result: RunResult, busy: bool = False) -> None:
         self.result = result
+        self.busy = busy
         self.calls: list[dict[str, object]] = []
 
     async def run(self, limit: int = 10, dry_run: bool = False) -> RunResult:
-        """Record the call and return the canned result."""
+        """Record the call and return the canned result (or 409-raise)."""
         self.calls.append({"limit": limit, "dry_run": dry_run})
+        if self.busy:
+            raise PipelineBusyError("pipeline run already in progress")
         return self.result
 
 
@@ -72,6 +75,13 @@ class TestEndpoints:
         assert client.post("/pipeline/run", json={"limit": 101}).status_code == 422
         assert orchestrator.calls == []
 
+    def test_run_pipeline_busy_returns_409(self) -> None:
+        orchestrator = FakeOrchestrator(_run_result(), busy=True)
+        client = _make_client(orchestrator, FakeRepo())
+        response = client.post("/pipeline/run", json={"limit": 5})
+        assert response.status_code == 409
+        assert "in progress" in response.json()["detail"]
+
     def test_leads_listing(self) -> None:
         repo = FakeRepo()
         repo.saved.append(make_verified_lead(domain="a.com"))
@@ -109,16 +119,3 @@ class TestLifespan:
         with TestClient(app) as client:
             assert client.get("/health").json() == {"status": "ok"}
             assert client.get("/leads").json() == {"items": [], "count": 0}
-
-
-def _summary_lead(domain: str) -> LeadSummary:
-    """A single LeadSummary for listing tests."""
-    return LeadSummary(
-        domain=domain,
-        name="Test Shop",
-        platform=Platform.SHOPIFY,
-        score=80,
-        status=VerificationStatus.PASSED,
-        is_qualified=True,
-        created_at=utcnow(),
-    )

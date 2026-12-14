@@ -11,11 +11,12 @@ from src.logging_conf import get_logger
 logger = get_logger(__name__)
 
 
-class SeedDiscovery:
+class MultiSourceDiscovery:
     """DiscoveryProvider implementation.
 
-    Reads the seed file; when a DuckDuckGoSearch instance is provided,
-    appends its results before deduplication and limiting.
+    Combines search results (primary) with the seed file (optional
+    bootstrap). A missing/empty seed file is a warning, not an error —
+    only a fully empty result raises.
     """
 
     def __init__(self, seeds_path: str, search: DuckDuckGoSearch | None = None) -> None:
@@ -24,15 +25,24 @@ class SeedDiscovery:
 
     async def discover(self, limit: int) -> list[Candidate]:
         """Return up to ``limit`` unique candidates (domain-deduplicated)."""
-        candidates = load_seeds(self._seeds_path)
+        candidates: list[Candidate] = []
 
         if self._search is not None:
             try:
-                found = await self._search.search(limit)
+                candidates.extend(await self._search.search(limit))
             except DiscoveryError as e:
                 logger.warning("search_failed", extra={"err": str(e)})
-                found = []
-            candidates.extend(found)
+
+        try:
+            candidates.extend(load_seeds(self._seeds_path))
+        except DiscoveryError as e:
+            logger.warning("seeds_unavailable", extra={"err": str(e)[:200]})
+
+        if not candidates:
+            raise DiscoveryError(
+                "no candidates: both search and seeds returned nothing "
+                f"(seeds_path={self._seeds_path!r})"
+            )
 
         unique: list[Candidate] = []
         seen: set[str] = set()
@@ -45,6 +55,10 @@ class SeedDiscovery:
         result = unique[:limit]
         logger.info(
             "discovery_done",
-            extra={"seeds_path": self._seeds_path, "returned": len(result)},
+            extra={
+                "seeds_path": self._seeds_path,
+                "returned": len(result),
+                "from_search": sum(1 for c in result if c.discovered_via.value == "search"),
+            },
         )
         return result
