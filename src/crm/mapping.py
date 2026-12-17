@@ -21,6 +21,7 @@ def to_airtable_fields(lead: VerifiedLead, draft: OutreachDraft | None = None) -
         "Evidence": " | ".join(item.claim for item in q.evidence)[:1000],
         "Missing Info": " | ".join(q.missing_information)[:1000],
         "Source Query": lead.company.candidate.source_query or "",
+        "Contact Email": lead.company.contact_email or "",
         "Draft By": "",
         "Outreach Subject": "",
         "Outreach Body": "",

@@ -1,0 +1,33 @@
+{
+  "run_id": "755f6e9621e5",
+  "qualifier": "openrouter:nvidia/nemotron-3-ultra-550b-a55b:free",
+  "crm_backend": "airtable",
+  "dry_run": false,
+  "candidates": 1,
+  "duplicates": 0,
+  "enriched": 1,
+  "qualified": 0,
+  "needs_review": 0,
+  "rejected": 0,
+  "not_qualified": 1,
+  "saved": 1,
+  "pushed": 0,
+  "crm_retried": 0,
+  "errors": [],
+  "duration_seconds": 75.638,
+  "outcomes": [
+    {
+      "domain": "commercerank.ai",
+      "company": "Poland Shopify Stores | 497 Ecommerce Stores & Insights | CommerceRank",
+      "platform": "shopify",
+      "score": 10,
+      "status": "passed",
+      "qualified": false,
+      "contact_email": "",
+      "crm_record_id": "",
+      "duplicate": false,
+      "error": ""
+    }
+  ],
+  "report_path": "data/reports/755f6e9621e5.json"
+}

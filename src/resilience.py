@@ -34,7 +34,7 @@ def is_transient_http_error(exc: BaseException) -> bool:
 
     Covers raw httpx exceptions plus the openai SDK error hierarchy —
     OpenRouter failures surface through the same SDK because its API
-    is OpenAI-compatible (ADR-008).
+    is OpenAI-compatible  .
     """
     if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
         return True

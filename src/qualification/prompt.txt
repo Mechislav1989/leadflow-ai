@@ -33,6 +33,8 @@ Rules:
   "fetched_urls" (pages that were actually downloaded). Never invent URLs.
 - "excerpt" MUST be a verbatim quote from the company field
   "raw_text_excerpt", or null. Never paraphrase or combine quotes.
+- Keep every "claim", "reason" and "excerpt" under 200 characters; at
+  most 10 reasons, evidence items and missing_information entries.
 - If you cannot cite a source_url for a claim, put it in "missing_information".
 - is_qualified = true requires score >= 50 AND at least one evidence item.
 - Be conservative: when in doubt, is_qualified = false.
@@ -40,3 +42,4 @@ Rules:
 <<<COMPANY_DATA
 {company_json}
 COMPANY_DATA>>>
+

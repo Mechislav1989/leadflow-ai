@@ -134,6 +134,13 @@ class TestHeuristicQualifier:
         endpoint_evidence = [e for e in result.evidence if "/products.json" in str(e.source_url)]
         assert endpoint_evidence, "expected an evidence item citing the products.json endpoint"
 
+    async def test_contact_email_adds_points_and_evidence(self) -> None:
+        qualifier = HeuristicQualifier()
+        with_email = await qualifier.qualify(make_enriched(contact_email="info@shop.com"))
+        without_email = await qualifier.qualify(make_enriched())
+        assert with_email.score == without_email.score + 5
+        assert any("contact e-mail" in e.claim.lower() for e in with_email.evidence)
+
     async def test_missing_information_is_short(self) -> None:
         # > 3 items would trigger a soft verification rule
         qualifier = HeuristicQualifier()

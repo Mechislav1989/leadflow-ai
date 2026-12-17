@@ -117,6 +117,17 @@ class HeuristicQualifier:
                     excerpt=None,
                 )
             )
+        if company.contact_email:
+            score += 5
+            reasons.append("Public business contact e-mail is published")
+            evidence.append(
+                EvidenceItem(
+                    claim=f"Public role-based contact e-mail ({company.contact_email}) "
+                    "published on the site",
+                    source_url=_contact_url(company),
+                    excerpt=None,
+                )
+            )
         if company.has_chat_widget:
             score += 10
             reasons.append("Chat widget detected (sign of manual customer ops)")

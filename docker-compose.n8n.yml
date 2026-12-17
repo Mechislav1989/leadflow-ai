@@ -1,0 +1,29 @@
+services:
+  # Optional n8n layer 
+  # LeadFlow HTTP contract. Start with:
+  #   docker compose -f docker-compose.yml -f docker-compose.n8n.yml --profile n8n up
+  # The core pipeline works fully without it.
+  app:
+    environment:
+      SCHEDULER_ENABLED: "false"
+  n8n:
+    image: n8nio/n8n:latest
+    profiles: ["n8n"]
+    depends_on:
+      app:
+        condition: service_started
+    ports:
+      - "5678:5678"
+    environment:
+      N8N_HOST: localhost
+      N8N_PORT: "5678"
+      GENERIC_TIMEZONE: UTC
+      # Exposed to workflow expressions as $env.LEADFLOW_WEBHOOK_URL:
+      LEADFLOW_WEBHOOK_URL: ${LEADFLOW_WEBHOOK_URL:-}
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n:/n8n-workflows:ro
+
+volumes:
+  n8n_data:

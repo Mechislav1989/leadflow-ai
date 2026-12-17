@@ -36,13 +36,27 @@ def extract_real_url(href: str) -> str | None:
     return None
 
 
+def interleave_round_robin(groups: list[list[Candidate]]) -> list[Candidate]:
+    """Merge per-query lists by position: q1[0], q2[0], ..., q1[1], q2[1], ...
+
+    Keeps the batch diverse across queries: no single query can fill
+    the whole result before the others contribute  .
+    """
+    merged: list[Candidate] = []
+    for position in range(max((len(group) for group in groups), default=0)):
+        for group in groups:
+            if position < len(group):
+                merged.append(group[position])
+    return merged
+
+
 class DuckDuckGoSearch:
     """Fetches candidate URLs from the DuckDuckGo HTML endpoint.
 
-    Runs one request per query (rate-limited between requests), stops
-    early once ``limit`` unique domains are collected. Transient HTTP
-    failures (timeouts, 429, 5xx) are retried with backoff + full
-    jitter (src/resilience.py, ADR-008) before a query gives up.
+    Runs one request per query (rate-limited between requests) and
+    merges the results round-robin. Transient HTTP failures (timeouts,
+    429, 5xx) are retried with backoff + full jitter
+    (src/resilience.py, ADR-008) before a query gives up.
     """
 
     def __init__(
@@ -61,38 +75,46 @@ class DuckDuckGoSearch:
         self._last_request_ts = 0.0
 
     async def search(self, limit: int) -> list[Candidate]:
-        """Return up to ``limit`` unique candidates across all queries."""
+        """Return up to ``limit`` unique candidates, round-robin across queries."""
+        groups = await self.search_all(per_query_limit=limit)
         candidates: list[Candidate] = []
         seen: set[str] = set()
-        queries_done = 0
-
-        for query in self._queries:
+        for candidate in interleave_round_robin(groups):
+            if candidate.domain in seen:
+                continue
+            seen.add(candidate.domain)
+            candidates.append(candidate)
             if len(candidates) >= limit:
                 break
-            try:
-                found = await self._search_one(query, limit - len(candidates))
-            except DiscoveryError as e:
-                # one failing query must not kill the other queries
-                logger.warning("search_query_failed", extra={"query": query, "err": str(e)[:200]})
-                continue
-            queries_done += 1
-            for candidate in found:
-                if candidate.domain in seen:
-                    continue
-                seen.add(candidate.domain)
-                candidates.append(candidate)
-                if len(candidates) >= limit:
-                    break
-
         logger.info(
             "search_done",
             extra={
                 "queries_total": len(self._queries),
-                "queries_ok": queries_done,
+                "queries_ok": len(groups),
                 "found": len(candidates),
             },
         )
         return candidates
+
+    async def search_all(self, per_query_limit: int) -> list[list[Candidate]]:
+        """Run EVERY query once; return one candidate list per query.
+
+        A failing query is logged and skipped; an empty one is logged
+        as a warning (captcha / thin results), so a silently shrinking
+        batch is visible in the demo log.
+        """
+        groups: list[list[Candidate]] = []
+        for query in self._queries:
+            try:
+                found = await self._search_one(query, per_query_limit)
+            except DiscoveryError as e:
+                # one failing query must not kill the other queries
+                logger.warning("search_query_failed", extra={"query": query, "err": str(e)[:200]})
+                continue
+            if not found:
+                logger.warning("search_query_empty", extra={"query": query})
+            groups.append(found)
+        return groups
 
     async def _search_one(self, query: str, limit: int) -> list[Candidate]:
         """One search page for one query; raises DiscoveryError on failure."""
@@ -114,8 +136,10 @@ class DuckDuckGoSearch:
                 retry_on=is_transient_http_error,
                 label=f"search:{query[:40]}",
             )
-        except httpx.HTTPError as e:
-            raise DiscoveryError(f"DuckDuckGo search failed: {e}") from e
+        except (httpx.HTTPError, httpx.InvalidURL) as e:
+            # InvalidURL (bad redirect target) is not an HTTPError — see
+            # the module docstring; both mean "this query is unusable".
+            raise DiscoveryError(f"DuckDuckGo search failed: {type(e).__name__}: {e}") from e
 
         soup = BeautifulSoup(response.text, "html.parser")
         now = utcnow()

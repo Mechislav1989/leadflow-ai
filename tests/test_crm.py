@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -32,9 +33,12 @@ class FakeAirtableTable:
     def __init__(
         self,
         results: list[object] | None = None,
+        records: list[dict[str, object]] | None = None,
     ) -> None:
         self._results = list(results or [{"id": "rec-ok"}])
+        self._records = list(records or [])
         self.calls = 0
+        self.deleted: list[str] = []
 
     def create(self, fields: dict[str, object]) -> dict[str, object]:
         """Pop the next scripted result (a dict record or an exception)."""
@@ -43,6 +47,16 @@ class FakeAirtableTable:
         if isinstance(result, Exception):
             raise result
         return result  # type: ignore[return-value]
+
+    def all(self, **options: object) -> list[dict[str, object]]:
+        """Existing records (for delete_all)."""
+        return [dict(record) for record in self._records]
+
+    def batch_delete(self, record_ids: Iterable[str]) -> list[dict[str, object]]:
+        """Record the deleted ids (for delete_all)."""
+        ids = list(record_ids)
+        self.deleted.extend(ids)
+        return [{"id": record_id, "deleted": True} for record_id in ids]
 
 
 class TestMapping:
@@ -60,6 +74,7 @@ class TestMapping:
             "Evidence",
             "Missing Info",
             "Source Query",
+            "Contact Email",
             "Draft By",
             "Outreach Subject",
             "Outreach Body",
@@ -69,6 +84,14 @@ class TestMapping:
         assert fields["Score"] == 80
         assert fields["Draft By"] == "template"
         assert fields["Outreach Subject"] == "Automation idea for Test Shop"
+        assert fields["Contact Email"] == ""  # no email by default
+
+    def test_contact_email_mapped_when_present(self) -> None:
+        lead = make_verified_lead()
+        lead = lead.model_copy(
+            update={"company": lead.company.model_copy(update={"contact_email": "info@shop.com"})}
+        )
+        assert to_airtable_fields(lead)["Contact Email"] == "info@shop.com"
 
     def test_draft_fields_empty_without_draft(self) -> None:
         fields = to_airtable_fields(make_verified_lead())
@@ -111,6 +134,59 @@ class TestAirtableClient:
         with pytest.raises(CRMError):
             await client.push(make_verified_lead())
         assert table.calls == 1  # client errors are not transient
+
+    async def test_select_option_422_is_actionable(self) -> None:
+        """A missing select option (e.g. Platform='woocommerce') must
+        tell the user to fix it in the Airtable UI, not dump raw HTTP."""
+        body = (
+            '{"error": {"type": "INVALID_MULTIPLE_CHOICE_OPTIONS", '
+            "'message': 'Insufficient permissions to create new "
+            'select option ""woocommerce""\'}}'
+        )
+        table = FakeAirtableTable([FakeHTTPError(422, body=body)])
+        client = AirtableCRMClient(table, retry_policy=_FAST_RETRY)
+        with pytest.raises(CRMError) as excinfo:
+            await client.push(make_verified_lead())
+        message = str(excinfo.value)
+        assert "select field rejected the value 'woocommerce'" in message
+        assert "add that option" in message
+        assert "cannot create select options" in message
+        assert table.calls == 1
+
+    async def test_other_422_keeps_the_raw_error(self) -> None:
+        """Only the select-option failure gets the hint; a different
+        422 (e.g. unknown field name) keeps its raw message."""
+        table = FakeAirtableTable(
+            [FakeHTTPError(422, body='{"error": {"type": "UNKNOWN_FIELD_NAMES"}}')]
+        )
+        client = AirtableCRMClient(table, retry_policy=_FAST_RETRY)
+        with pytest.raises(CRMError) as excinfo:
+            await client.push(make_verified_lead())
+        message = str(excinfo.value)
+        assert message.startswith("Airtable push failed for example.com")
+        assert "select field rejected" not in message
+
+    async def test_delete_all_removes_every_record(self) -> None:
+        table = FakeAirtableTable(records=[{"id": "rec-1"}, {"id": "rec-2"}])
+        client = AirtableCRMClient(table, retry_policy=_FAST_RETRY)
+        assert await client.delete_all() == 2
+        assert table.deleted == ["rec-1", "rec-2"]
+
+    async def test_delete_all_on_empty_table(self) -> None:
+        table = FakeAirtableTable()
+        client = AirtableCRMClient(table, retry_policy=_FAST_RETRY)
+        assert await client.delete_all() == 0
+        assert table.deleted == []
+
+    async def test_delete_all_failure_raises_crm_error(self) -> None:
+        class ExplodingTable(FakeAirtableTable):
+            def all(self, **options: object) -> list[dict[str, object]]:
+                raise FakeHTTPError(500)
+
+        table = ExplodingTable()
+        client = AirtableCRMClient(table, retry_policy=_FAST_RETRY)
+        with pytest.raises(CRMError, match="delete-all failed"):
+            await client.delete_all()
 
 
 class TestLocalFileCRM:

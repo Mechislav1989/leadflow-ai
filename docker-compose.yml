@@ -21,16 +21,28 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://leadflow:leadflow@db:5432/leadflow
       SEEDS_PATH: data/seed_urls.txt
-      # Fill these in .env to enable the real LLM / Airtable:
+      # Lead discovery: multi-query search (primary) + seeds (bootstrap)
+      DISCOVERY_SEARCH: ${DISCOVERY_SEARCH:-true}
+      # duckduckgo (free, no key) or serper (Google API, free tier)
+      DISCOVERY_SEARCH_PROVIDER: ${DISCOVERY_SEARCH_PROVIDER:-duckduckgo}
+      SERPER_API_KEY: ${SERPER_API_KEY:-}
+      DISCOVERY_SEARCH_QUERIES: ${DISCOVERY_SEARCH_QUERIES:-}
+      # Fill these in .env to enable the real LLM (OpenRouter) / Airtable;
+      # missing keys degrade loudly to heuristic / local JSONL:
       LLM_PROVIDER: ${LLM_PROVIDER:-heuristic}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
-      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+      LLM_MODEL: ${LLM_MODEL:-openai/gpt-4o-mini}
+      LLM_JSON_MODE: ${LLM_JSON_MODE:-true}
+      HTTP_RETRY_ATTEMPTS: ${HTTP_RETRY_ATTEMPTS:-3}
+      HTTP_RETRY_INITIAL_WAIT: ${HTTP_RETRY_INITIAL_WAIT:-1.0}
+      HTTP_RETRY_MAX_WAIT: ${HTTP_RETRY_MAX_WAIT:-10.0}
       AIRTABLE_API_KEY: ${AIRTABLE_API_KEY:-}
       AIRTABLE_BASE_ID: ${AIRTABLE_BASE_ID:-}
       AIRTABLE_TABLE: ${AIRTABLE_TABLE:-Leads}
       SCHEDULER_ENABLED: "true"
       PIPELINE_CRON: ${PIPELINE_CRON:-0 6 * * *}
+      PIPELINE_CONCURRENCY: ${PIPELINE_CONCURRENCY:-3}
     env_file:
       - .env
     ports:

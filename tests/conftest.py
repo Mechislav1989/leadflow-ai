@@ -13,7 +13,6 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.pool import StaticPool
 from src.contracts import (
     Candidate,
     CatalogSizeSource,
@@ -55,6 +54,7 @@ def make_enriched(
     name: str | None = "Test Shop",
     platform: Platform = Platform.SHOPIFY,
     has_contact_page: bool = True,
+    contact_email: str | None = None,
     has_chat_widget: bool = True,
     catalog_size: int | None = 12,
     excerpt: str = "Delivery and shipping worldwide. Add to cart.",
@@ -77,6 +77,7 @@ def make_enriched(
         name=name,
         platform=platform,
         has_contact_page=has_contact_page,
+        contact_email=contact_email,
         has_chat_widget=has_chat_widget,
         estimated_catalog_size=catalog_size,
         catalog_size_source=catalog_source
@@ -212,6 +213,10 @@ class FakeRepo:
         """True if the domain was seen."""
         return domain in self.domains
 
+    async def list_all_domains(self, limit: int = 10_000) -> set[str]:
+        """All stored domains (exclusion set for discovery)."""
+        return set(self.domains)
+
     async def list_unpushed(self, limit: int = 50) -> list[VerifiedLead]:
         """Saved, qualified, passed leads without a CRM record id."""
         return [
@@ -225,6 +230,17 @@ class FakeRepo:
     async def mark_crm_pushed(self, domain: str, record_id: str) -> None:
         """Record delivery."""
         self.crm_record_ids[domain] = record_id
+
+    async def reset_legacy_crm_delivery(self) -> int:
+        """Drop markers written by a different backend (local-/legacy:)."""
+        stale = [
+            domain
+            for domain, record_id in self.crm_record_ids.items()
+            if record_id.startswith(("local-", "legacy:"))
+        ]
+        for domain in stale:
+            del self.crm_record_ids[domain]
+        return len(stale)
 
     async def list_recent(
         self, limit: int = 20, status: VerificationStatus | None = None
@@ -248,9 +264,9 @@ class FakeRepo:
 class FakeHTTPError(Exception):
     """Duck-typed requests.HTTPError for Airtable retry tests."""
 
-    def __init__(self, status_code: int) -> None:
+    def __init__(self, status_code: int, body: str = "") -> None:
         super().__init__(f"HTTP {status_code}")
-        self.response = SimpleNamespace(status_code=status_code)
+        self.response = SimpleNamespace(status_code=status_code, text=body)
 
 
 @pytest.fixture
@@ -279,13 +295,16 @@ async def http_client() -> AsyncIterator[httpx.AsyncClient]:
 
 
 @pytest.fixture
-async def session_factory() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
-    """SQLite in-memory engine with created schema (single shared connection)."""
-    engine = create_async_engine(
-        "sqlite+aiosqlite://",
-        poolclass=StaticPool,
-        connect_args={"check_same_thread": False},
-    )
+async def session_factory(tmp_path: Path) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """File-backed SQLite with created schema.
+
+    Unlike in-memory StaticPool (ONE shared connection for all
+    sessions, where concurrent commits clobber each other), every
+    session here gets its own pooled connection and SQLite file
+    locking serializes the writers — the same concurrency model as
+    the production repository (see src/storage/repository.py).
+    """
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'test.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, expire_on_commit=False)

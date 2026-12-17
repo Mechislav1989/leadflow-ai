@@ -16,12 +16,11 @@ USER_AGENT_TOKEN = "LeadFlowAI"
 
 
 class RobotGuard:
-    """Caches one parsed robots.txt per origin; thread-safe via a lock."""
+    """Caches one parsed robots.txt per origin; one in-flight task per origin."""
 
     def __init__(self, client: httpx.AsyncClient) -> None:
         self._client = client
-        self._cache: dict[str, RobotFileParser | None] = {}
-        self._lock = asyncio.Lock()
+        self._tasks: dict[str, asyncio.Task[RobotFileParser | None]] = {}
 
     async def allows(self, url: str) -> bool:
         """True when robots.txt permits fetching ``url`` for our agent."""
@@ -35,10 +34,18 @@ class RobotGuard:
         return allowed
 
     async def _parser_for(self, origin: str) -> RobotFileParser | None:
-        async with self._lock:
-            if origin not in self._cache:
-                self._cache[origin] = await self._fetch_parser(origin)
-            return self._cache[origin]
+        """Share one in-flight robots.txt fetch per origin.
+
+        Callers of the same origin await the same task; different
+        origins proceed concurrently. A cancelled caller does not
+        cancel the shared task — the fetch result stays cached for
+        the remaining awaiters.
+        """
+        task = self._tasks.get(origin)
+        if task is None:
+            task = asyncio.create_task(self._fetch_parser(origin))
+            self._tasks[origin] = task
+        return await asyncio.shield(task)
 
     async def _fetch_parser(self, origin: str) -> RobotFileParser | None:
         """Fetch and parse robots.txt; never raises (allow on any doubt)."""

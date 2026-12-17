@@ -55,7 +55,26 @@ class LLMQualifier:
         last_error: Exception | None = None
 
         for attempt in range(1, _MAX_ATTEMPTS + 1):
-            raw = await self._completion(prompt)
+            try:
+                raw = await self._completion(prompt)
+            except ValueError as e:
+                # Empty completion content (raised by the shared
+                # completion fn): often a one-off provider quirk, so
+                # it consumes the retry budget like invalid JSON. A
+                # persistent failure still ends in QualificationError.
+                last_error = e
+                logger.warning(
+                    "qualification_empty_completion",
+                    extra={"domain": domain, "attempt": attempt, "err": str(e)[:200]},
+                )
+                continue
+            except Exception as e:
+                # Provider/transport errors (401, 402, 400, exhausted
+                # retries) must surface as a domain error, not escape
+                # through asyncio.gather and kill the run.
+                raise QualificationError(
+                    f"LLM call failed for {domain}: {type(e).__name__}: {e}"
+                ) from e
             try:
                 data = json.loads(raw)
                 result = _validate(data)
@@ -77,14 +96,81 @@ class LLMQualifier:
             return result
 
         raise QualificationError(
-            f"LLM returned invalid output for {domain} after {_MAX_ATTEMPTS} attempts: {last_error}"
+            f"LLM produced no usable output for {domain} "
+            f"after {_MAX_ATTEMPTS} attempts: {last_error}"
         ) from last_error
 
 
 def _validate(data: Any) -> LeadQualification:
-    """Validate parsed JSON into a LeadQualification (score may arrive as float)."""
+    """Validate parsed JSON into a LeadQualification (score may arrive as float).
+
+    LLM output is normalized BEFORE validation: cosmetic violations
+    (overlong strings, surplus list items) are trimmed instead of
+    failing the whole call — an LLM that quotes a 400-character excerpt
+    still produced a usable verdict. Semantic violations (score out of
+    range, fabricated URLs) keep failing validation and trigger the
+    regular retry.
+    """
     if isinstance(data, dict):
+        data = _normalize(data)
         score = data.get("score")
         if isinstance(score, float) and score.is_integer():
             data = {**data, "score": int(score)}
     return LeadQualification.model_validate(data)
+
+
+#: Field length limits mirrored from contracts.LeadQualification — the
+#: normalization target for overlong LLM strings (claim / excerpt / reason).
+_MAX_ITEM_LENGTH = 300
+_MAX_LIST_ITEMS = 10
+
+
+def _normalize(data: dict[str, Any]) -> dict[str, Any]:
+    """Trim cosmetic schema violations in a copy of the LLM output.
+
+    - every string value is cut to ``_MAX_ITEM_LENGTH`` characters
+    (claim / excerpt / reason / missing-info text);
+    - reasons / evidence / missing_information lists are cut to
+    ``_MAX_LIST_ITEMS`` items; non-string / non-object entries drop out.
+    """
+    # a mutable holder so the nested helpers can flag changes without
+    # nonlocal assignments that linters consider dead
+    changed = {"yes": False}
+
+    def cut(value: str) -> str:
+        if len(value) > _MAX_ITEM_LENGTH:
+            changed["yes"] = True
+            return value[:_MAX_ITEM_LENGTH]
+        return value
+
+    def cut_str_list(items: Any) -> Any:
+        if not isinstance(items, list):
+            return items
+        kept = [cut(item) for item in items if isinstance(item, str)]
+        if len(kept) > _MAX_LIST_ITEMS:
+            changed["yes"] = True
+            return kept[:_MAX_LIST_ITEMS]
+        return kept
+
+    result = dict(data)
+    for key in ("reasons", "missing_information"):
+        if key in result:
+            result[key] = cut_str_list(result[key])
+    evidence = result.get("evidence")
+    if isinstance(evidence, list):
+        trimmed: list[Any] = []
+        for item in evidence:
+            if not isinstance(item, dict):
+                changed["yes"] = True
+                continue
+            trimmed.append({k: cut(v) if isinstance(v, str) else v for k, v in item.items()})
+        if len(trimmed) > _MAX_LIST_ITEMS:
+            changed["yes"] = True
+            trimmed = trimmed[:_MAX_LIST_ITEMS]
+        result["evidence"] = trimmed
+    if changed["yes"]:
+        logger.warning(
+            "qualification_output_normalized",
+            extra={"err": "overlong strings or surplus items trimmed"},
+        )
+    return result

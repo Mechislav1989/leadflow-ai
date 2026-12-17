@@ -67,3 +67,38 @@ class TestLLMSettings:
         assert settings.http_retry_attempts == 3
         assert settings.http_retry_initial_wait == 1.0
         assert settings.http_retry_max_wait == 10.0
+
+
+class TestSearchSettings:
+    def test_duckduckgo_is_the_default_backend(self) -> None:
+        """A fresh clone works with zero keys; DDG needs none (ADR-004)."""
+        settings = Settings(_env_file=None)
+        assert settings.discovery_search_provider == "duckduckgo"
+        assert settings.serper_api_key == ""
+        assert settings.serper_base_url == "https://google.serper.dev"
+
+    def test_provider_accepts_only_known_backends(self) -> None:
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, discovery_search_provider="bing")
+
+
+class TestCronValidation:
+    def test_valid_crontabs_pass(self) -> None:
+        for cron in ("0 6 * * *", "0 */3 * * *", "30 9 * * 1-5"):
+            assert Settings(_env_file=None, pipeline_cron=cron).pipeline_cron == cron
+
+    def test_short_cron_is_rejected_with_actionable_message(self) -> None:
+        # '0 */3' (2 fields) once crashed the app deep in the FastAPI
+        # lifespan with APScheduler's cryptic 'Wrong number of fields'.
+        with pytest.raises(ValidationError, match="PIPELINE_CRON"):
+            Settings(_env_file=None, pipeline_cron="0 */3")
+
+    def test_garbage_cron_is_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="PIPELINE_CRON"):
+            Settings(_env_file=None, pipeline_cron="banana")
+
+    def test_error_message_names_the_expected_format(self) -> None:
+        with pytest.raises(ValidationError) as exc_info:
+            Settings(_env_file=None, pipeline_cron="0 6")
+        assert "5-field crontab" in str(exc_info.value)
+        assert "minute hour day-of-month month day-of-week" in str(exc_info.value)

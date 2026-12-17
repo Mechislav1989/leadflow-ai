@@ -1,11 +1,8 @@
-"""Domain contracts: Pydantic models and service interfaces.
-
-Single source of truth: docs/contracts.md. Keep them in sync.
-"""
+"""Domain contracts: Pydantic models and service interfaces."""
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Protocol
 from urllib.parse import urlparse
@@ -59,6 +56,19 @@ class VerificationStatus(StrEnum):
     REJECTED = "rejected"
 
 
+class AttemptStatus(StrEnum):
+    """Negative outcome of one pipeline attempt on a domain.
+
+    Tracked in the attempts table so discovery can skip recently failed
+    domains for ``discovery_cooldown_days`` instead of re-spending
+    fetches and LLM calls on them every daily run.
+    """
+
+    UNREACHABLE = "unreachable"  # enrichment failed (site down / robots)
+    REJECTED = "rejected"  # verification hard rules rejected the lead
+    NOT_QUALIFIED = "not_qualified"  # scored below the bar
+
+
 class Candidate(BaseModel):
     """Discovery result: a URL before enrichment.
 
@@ -110,6 +120,10 @@ class EnrichedCompany(BaseModel):
     name: str | None = Field(default=None, max_length=200)
     platform: Platform
     has_contact_page: bool = False
+    #: Public general-purpose contact e-mail (info@, hello@, ...) found in
+    #: a mailto: link on the homepage or the contact page. Role addresses
+    #: only — personal mailboxes are out of scope (privacy non-goal).
+    contact_email: str | None = Field(default=None, max_length=254)
     has_chat_widget: bool = False
     estimated_catalog_size: int | None = Field(default=None, ge=0)
     catalog_size_source: CatalogSizeSource | None = None
@@ -139,7 +153,13 @@ class LeadQualification(BaseModel):
 
 
 class VerifiedLead(BaseModel):
-    """A lead after the verification layer has checked the qualification."""
+    """A lead after the verification layer has checked the qualification.
+
+    ``outreach_draft`` is set by the orchestrator before the lead is
+    saved, so the email travels inside the lead payload and CRM retries
+    reuse the stored draft instead of paying for a new LLM call
+     . ``None`` for everything that is not pushed to the CRM.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -148,6 +168,7 @@ class VerifiedLead(BaseModel):
     status: VerificationStatus
     rejection_reasons: list[str] = Field(default_factory=list)
     verified_at: datetime
+    outreach_draft: OutreachDraft | None = None
 
 
 class OutreachDraft(BaseModel):
@@ -182,9 +203,28 @@ class LeadSummary(BaseModel):
 
 
 class DiscoveryProvider(Protocol):
-    """Finds candidate URLs."""
+    """Finds candidate URLs.
 
-    async def discover(self, limit: int) -> list[Candidate]: ...
+    ``exclude_domains`` (known leads + domains cooling down after a
+    failed attempt) must be filtered BEFORE the result is cut to
+    ``limit``, so rejected domains do not occupy slots of every run.
+    """
+
+    async def discover(
+        self, limit: int, *, exclude_domains: set[str] | None = None
+    ) -> list[Candidate]: ...
+
+
+class WebSearchProvider(Protocol):
+    """One web-search backend (DuckDuckGo HTML, Serper API, ...).
+
+    Implementations run every configured query once, merge the results
+    and return up to ``limit`` unique candidates with ``source_query``
+    set for traceability. A query that fails is logged and skipped —
+    it must not break the other queries.
+    """
+
+    async def search(self, limit: int) -> list[Candidate]: ...
 
 
 class Enricher(Protocol):
@@ -214,13 +254,31 @@ class LeadRepository(Protocol):
 
     async def exists_by_domain(self, domain: str) -> bool: ...
 
+    async def list_all_domains(self, limit: int = 10_000) -> set[str]: ...
+
     async def list_unpushed(self, limit: int = 50) -> list[VerifiedLead]: ...
 
     async def mark_crm_pushed(self, domain: str, record_id: str) -> None: ...
 
+    async def reset_legacy_crm_delivery(self) -> int:
+        """Null delivery markers written by a different CRM backend.
+
+        Returns the number of qualified leads whose markers were reset;
+        see ``python -m src redeliver-crm`` (ADR-010).
+        """
+        ...
+
     async def list_recent(
         self, limit: int = 20, status: VerificationStatus | None = None
     ) -> list[LeadSummary]: ...
+
+
+class DomainAttemptStore(Protocol):
+    """Tracks negative outcomes per domain (discovery cooldown)."""
+
+    async def record_attempt(self, domain: str, status: AttemptStatus) -> None: ...
+
+    async def list_cooling_domains(self, cooldown: timedelta, limit: int = 10_000) -> set[str]: ...
 
 
 class CRMClient(Protocol):

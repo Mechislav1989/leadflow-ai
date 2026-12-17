@@ -1,4 +1,4 @@
-"""Local JSONL CRM fallback for demo mode without Airtable keys (ADR-004)."""
+"""Local JSONL CRM fallback for demo mode without Airtable keys  ."""
 
 from __future__ import annotations
 

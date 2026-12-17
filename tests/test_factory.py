@@ -1,17 +1,22 @@
-"""Factory tests: LLM provider selection for OpenRouter, retry wiring
-for transient provider errors, JSON mode toggle (ADR-008)."""
+"""Factory tests: LLM provider selection for OpenRouter, graceful
+fallbacks without keys, retry wiring for transient provider errors,
+JSON mode toggle, search backend selection (ADR-004, ADR-008)."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import httpx
 import httpx2
 import openai
 import pytest
 from src.config import Settings
-from src.exceptions import ConfigError
-from src.pipeline.factory import build_llm_completion, build_qualifier
+from src.discovery.search import DuckDuckGoSearch
+from src.discovery.serper import SerperSearch
+from src.pipeline.factory import build_llm_completion, build_qualifier, build_search
+from src.qualification.fallback import FallbackQualifier
 from src.resilience import RetryPolicy
 
 
@@ -59,10 +64,18 @@ class TestBuildLLMCompletion:
         settings = Settings(_env_file=None)  # default provider: heuristic
         assert build_llm_completion(settings, _as_sdk_client(FakeLLMClient())) is None
 
-    def test_openrouter_without_key_fails_fast(self) -> None:
+    async def test_openrouter_without_key_falls_back_to_heuristic(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Missing key degrades loudly, it does not crash the run (ADR-004)."""
         settings = Settings(_env_file=None, llm_provider="openrouter")
-        with pytest.raises(ConfigError, match="OPENROUTER_API_KEY"):
-            build_llm_completion(settings, _as_sdk_client(FakeLLMClient()))
+        with caplog.at_level("WARNING", logger="src.pipeline.factory"):
+            completion = build_llm_completion(settings, _as_sdk_client(FakeLLMClient()))
+        assert completion is None
+        assert any("llm_fallback_to_heuristic" in r.message for r in caplog.records)
+        # the run stays alive: the heuristic qualifier is selected
+        _qualifier, name = build_qualifier(settings, None)
+        assert name == "heuristic"
 
     async def test_completion_returns_content(self) -> None:
         client = FakeLLMClient(content='{"score": 80}')
@@ -130,6 +143,15 @@ class TestBuildQualifier:
         _, name = build_qualifier(_settings(), completion)
         assert name == "openrouter:openai/gpt-4o-mini"
 
+    def test_llm_mode_wraps_llm_with_heuristic_fallback(self) -> None:
+        """A dead provider must cost accuracy, not the lead: the LLM
+        qualifier is decorated with the deterministic heuristic."""
+        client = FakeLLMClient()
+        completion = build_llm_completion(_settings(), _as_sdk_client(client))
+        assert completion is not None
+        qualifier, _ = build_qualifier(_settings(), completion)
+        assert isinstance(qualifier, FallbackQualifier)
+
 
 class TestSettingsRetryPolicy:
     def test_settings_map_to_retry_policy(self) -> None:
@@ -147,3 +169,87 @@ class TestSettingsRetryPolicy:
         assert settings.openrouter_base_url == "https://openrouter.ai/api/v1"
         assert settings.llm_model == "openai/gpt-4o-mini"
         assert settings.llm_json_mode is True
+
+
+class TestBuildSearch:
+    def test_disabled_search_returns_none(self) -> None:
+        settings = Settings(_env_file=None, discovery_search=False)
+        assert build_search(settings, cast(httpx.AsyncClient, object())) is None
+
+    def test_duckduckgo_is_the_default_backend(self) -> None:
+        settings = Settings(_env_file=None)
+        search = build_search(settings, cast(httpx.AsyncClient, object()))
+        assert isinstance(search, DuckDuckGoSearch)
+
+    def test_serper_selected_with_key(self) -> None:
+        settings = Settings(
+            _env_file=None, discovery_search_provider="serper", serper_api_key="serper-key"
+        )
+        search = build_search(settings, cast(httpx.AsyncClient, object()))
+        assert isinstance(search, SerperSearch)
+
+    def test_serper_without_key_falls_back_to_duckduckgo(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        settings = Settings(_env_file=None, discovery_search_provider="serper", serper_api_key="")
+        with caplog.at_level("WARNING", logger="src.pipeline.factory"):
+            search = build_search(settings, cast(httpx.AsyncClient, object()))
+        assert isinstance(search, DuckDuckGoSearch)
+        assert any("search_fallback_to_duckduckgo" in r.message for r in caplog.records)
+
+    def test_serper_key_without_provider_switch_is_ignored_loudly(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A key without DISCOVERY_SEARCH_PROVIDER=serper is a silent no-op
+        otherwise — the most confusing trap while debugging an empty
+        discovery, so it must warn naming the variable to set."""
+        settings = Settings(_env_file=None, serper_api_key="some-key")
+        with caplog.at_level("WARNING", logger="src.pipeline.factory"):
+            search = build_search(settings, cast(httpx.AsyncClient, object()))
+        assert isinstance(search, DuckDuckGoSearch)
+        assert any("serper_key_ignored" in r.message for r in caplog.records)
+
+    def test_duckduckgo_default_logs_no_warnings(self, caplog: pytest.LogCaptureFixture) -> None:
+        """A clean default configuration must not produce log noise."""
+        settings = Settings(_env_file=None)
+        with caplog.at_level("WARNING", logger="src.pipeline.factory"):
+            search = build_search(settings, cast(httpx.AsyncClient, object()))
+        assert isinstance(search, DuckDuckGoSearch)
+        assert not caplog.records
+
+
+class TestBuildOrchestratorArtifacts:
+    async def test_reporter_and_notifier_wired_from_settings(self, tmp_path: Path) -> None:
+        """JsonFileReporter is always wired; SlackNotifier only with a
+        webhook URL (ADR-010)."""
+        from sqlalchemy.ext.asyncio import (
+            async_sessionmaker,
+            create_async_engine,
+        )
+        from src.pipeline.factory import build_orchestrator
+        from src.storage.models import Base
+
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with httpx.AsyncClient() as client:
+                settings = _settings(
+                    reports_dir=str(tmp_path / "reports"),
+                    slack_webhook_url="https://hooks.slack.com/services/T/B/x",
+                )
+                orchestrator = build_orchestrator(
+                    settings, client, factory, _as_sdk_client(FakeLLMClient())
+                )
+                # White-box: verify the wiring done by the factory.
+                assert orchestrator._reporter is not None
+                assert orchestrator._notifier is not None
+
+                bare = build_orchestrator(
+                    _settings(), client, factory, _as_sdk_client(FakeLLMClient())
+                )
+                assert bare._reporter is not None  # report file always
+                assert bare._notifier is None  # no webhook -> no notifier
+        finally:
+            await engine.dispose()

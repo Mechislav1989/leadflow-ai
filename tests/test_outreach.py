@@ -74,6 +74,46 @@ class TestLLMOutreachWriter:
         # raw HTML / unverifiable text is NOT sent to the writer
         assert "raw_text_excerpt" not in block
         assert "untrusted third-party website" in prompt
+        # the internal score must never leak into a client email
+        assert "score" not in block
+
+    async def test_prompt_restricts_product_claims_to_two_capabilities(self) -> None:
+        """The LLM used to invent features; the prompt now pins the story.
+
+        Only two product capabilities may ever appear: orders in one
+        place and automatic customer notifications (seen in production
+        drafts: "flags high-value orders", "syncs customer data").
+        """
+        completion = ScriptedCompletion([json.dumps(VALID_DRAFT)])
+        writer = LLMOutreachWriter(completion, model="gpt-test")
+        await writer.draft(make_verified_lead())
+        prompt = completion.prompts[0]
+        assert "ONLY these two" in prompt
+        assert "one place" in prompt or "one dashboard" in prompt
+        assert "automatic notifications" in prompt
+        assert "Never" in prompt and "other features" in prompt
+
+    async def test_template_states_only_verifiable_facts(self) -> None:
+        writer = TemplateOutreachWriter()
+        draft = await writer.draft(make_verified_lead())
+        # the chat widget is mentioned as a verifiable on-page fact,
+        # with NO invented claims about how its orders are processed
+        assert "chat widget is available" in draft.body
+        assert "handled manually" not in draft.body
+        assert "several hours" not in draft.body
+        assert "score" not in draft.body
+
+    async def test_template_subject_survives_huge_name(self) -> None:
+        """A 200-char SEO title cannot overflow the draft (ADR-009)."""
+        lead = make_verified_lead()
+        huge_name = "Very Long SEO Title " * 10  # 200 chars
+        lead = lead.model_copy(
+            update={"company": lead.company.model_copy(update={"name": huge_name})}
+        )
+        writer = TemplateOutreachWriter()
+        draft = await writer.draft(lead)
+        assert len(draft.subject) <= 200
+        assert draft.subject.startswith("Automation idea for Very Long SEO Title")
 
     async def test_invalid_json_retried_then_raises(self) -> None:
         completion = ScriptedCompletion(["nope", "still nope"])

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import Boolean, DateTime, Integer, String, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import JSON
+
+
+def utcnow_naive() -> datetime:
+    """Naive UTC timestamp (SQLite DateTime columns are timezone-naive)."""
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 class Base(DeclarativeBase):
@@ -26,7 +31,7 @@ class LeadRow(Base):
     insert order (created_at has only second resolution on SQLite).
     ``crm_record_id`` is the outbox marker: a qualified lead with a
     NULL record id was saved but not yet delivered to the CRM and is
-    retried on the next run (ADR-006).
+    retried on the next run  .
     """
 
     __tablename__ = "leads"
@@ -43,3 +48,19 @@ class LeadRow(Base):
     crm_pushed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
     payload: Mapped[dict[str, object]] = mapped_column(JSONVariant)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class DomainAttemptRow(Base):
+    """Last negative outcome per domain (discovery cooldown, ADR-009).
+
+    Rejected, not-qualified and unreachable domains land here; for
+    ``discovery_cooldown_days`` they are excluded from discovery so
+    they stop occupying candidate slots (and LLM budget) every day.
+    """
+
+    __tablename__ = "domain_attempts"
+
+    domain: Mapped[str] = mapped_column(String(253), primary_key=True)
+    status: Mapped[str] = mapped_column(String(20))
+    attempts: Mapped[int] = mapped_column(Integer, default=1)
+    last_attempt_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive)

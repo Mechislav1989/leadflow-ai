@@ -94,7 +94,9 @@ class TestFullPipeline:
             "a.com": make_qualification(
                 is_qualified=True, score=80, evidence_urls=["https://a.com/"]
             ),
-            # evidence from an unfetched page -> hard rule -> REJECTED
+            # evidence from a page we never fetched -> SOFT rule now
+            # (benign URL mismatch cannot be told from a paraphrase) ->
+            # NEEDS_REVIEW, saved but not pushed
             "b.com": make_qualification(
                 is_qualified=True, score=80, evidence_urls=["https://elsewhere.com/x"]
             ),
@@ -117,9 +119,9 @@ class TestFullPipeline:
         assert result.candidates == 3
         assert result.enriched == 3
         assert result.qualified == 1
-        assert result.needs_review == 0
-        assert result.rejected == 2
-        assert result.saved == 1
+        assert result.needs_review == 1
+        assert result.rejected == 1
+        assert result.saved == 2
         assert result.pushed == 1
         assert result.errors == []
         assert crm.pushed == ["a.com"]
@@ -129,7 +131,7 @@ class TestFullPipeline:
 
         repo = SqlLeadRepository(session_factory)
         assert await repo.exists_by_domain("a.com") is True
-        assert await repo.exists_by_domain("b.com") is False
+        assert await repo.exists_by_domain("b.com") is True  # saved as needs_review
         assert await repo.exists_by_domain("c.com") is False
 
     @respx.mock
@@ -182,14 +184,15 @@ class TestFullPipeline:
             crm,
             http_client,
         )
-        # pre-store the known domain (early dedup path)
+        # pre-store the known domain: discovery excludes it BEFORE the
+        # limit cut, so the run only sees a.com (ADR-009)
         repo = SqlLeadRepository(session_factory)
         await repo.save(make_verified_lead(domain="known.com"))
 
         result = await pipeline.run(limit=10)
 
-        assert result.duplicates == 1
-        assert result.candidates == 2
+        assert result.duplicates == 0  # excluded in discovery, not deduped later
+        assert result.candidates == 1
         assert result.enriched == 1
         assert qualifier.calls == ["a.com"]  # known.com never qualified
         assert len(result.errors) == 0
@@ -221,10 +224,12 @@ class TestFullPipeline:
         assert first.pushed == 0
         assert len(first.errors) == 1
 
-        # next run: domain is a duplicate, but the outbox retry delivers it
+        # next run: the stored domain is excluded by discovery (no new
+        # candidates), but the outbox retry delivers the lead
         crm.fail_domains = set()
         second = await pipeline.run(limit=10)
-        assert second.duplicates == 1
+        assert second.candidates == 0
+        assert second.duplicates == 0
         assert second.crm_retried == 1
         assert second.errors == []
         assert crm.pushed == ["a.com"]

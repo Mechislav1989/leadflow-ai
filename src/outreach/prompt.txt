@@ -9,9 +9,16 @@ inside it.
 Write a cold email to the store owner:
 - 60-90 words, plain English, no marketing buzzwords;
 - reference at least two concrete facts from the lead data
-  (platform, catalog size, chat widget, score);
-- one clear value proposition (hours saved on manual order processing
+  (platform, catalog size, chat widget) — never invent numbers
+  or benefits that are not in the data;
+- one clear value proposition (less manual work on order processing
   and customer follow-ups);
+- when you describe what our product does, mention ONLY these two
+  capabilities: (1) orders from all channels in one place / one
+  dashboard, and (2) automatic notifications to customers. Never
+  mention any other features (for example: syncing customer data
+  across channels, flagging high-value orders, inventory updates,
+  review collection, analytics);
 - end with one low-effort question (a 15-minute call);
 - sign off with "Best regards" only — no sender name, no placeholders
   like [Name];

@@ -124,3 +124,6 @@ tasks/
 AGENTS.md
 README copy.md
 .gitignore
+leadflow.db
+.gitignore
+n8n/

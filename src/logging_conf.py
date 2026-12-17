@@ -10,22 +10,60 @@ import logging
 
 _FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 _EXTRA_KEYS = (
+    # lead / domain state
     "domain",
     "status",
     "platform",
     "score",
     "is_qualified",
-    "err",
     "reasons",
     "run_id",
-    "count",
+    # errors and retries
+    "err",
+    "label",
+    "attempt",
+    "delay_s",
+    # discovery
+    "query",
     "found",
-    "cron",
+    "queries_total",
+    "queries_ok",
+    "pool_target",
+    "excluded_dropped",
+    "excluded_total",
+    "seeds_path",
+    "returned",
+    "from_search",
+    "line",
+    "provider",
+    # pipeline counters
+    "count",
     "candidates",
+    "duplicates",
     "enriched",
     "qualified",
     "pushed",
+    "total",
     "errors",
+    "crm_retried",
+    "cron",
+    # enrichment / fetch details
+    "url",
+    "origin",
+    "bytes",
+    "charset",
+    "handles",
+    "name_len",
+    "catalog_source",
+    "has_contact_page",
+    "has_email",
+    "fetch_errors",
+    # crm / outreach / misc
+    "by",
+    "record_id",
+    "marker",
+    "qualifier",
+    "crm",
 )
 
 

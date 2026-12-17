@@ -1,8 +1,10 @@
-"""LLMQualifier tests: strict JSON, retry, prompt injection isolation."""
+"""LLMQualifier tests: strict JSON, output normalization, retry,
+prompt injection isolation."""
 
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 from src.exceptions import QualificationError
@@ -10,7 +12,7 @@ from src.qualification.service import LLMQualifier, _sanitize
 
 from tests.conftest import make_enriched
 
-VALID = {
+VALID: dict[str, Any] = {
     "is_qualified": True,
     "score": 80,
     "reasons": ["Shopify store with a large catalog"],
@@ -26,9 +28,13 @@ VALID = {
 
 
 class ScriptedCompletion:
-    """Async completion stub returning a scripted sequence of strings."""
+    """Async completion stub returning a scripted sequence.
 
-    def __init__(self, responses: list[str]) -> None:
+    A scripted item may be an Exception — it is raised instead of
+    returned, to imitate provider/transport failures.
+    """
+
+    def __init__(self, responses: list[str | Exception]) -> None:
         self._responses = list(responses)
         self.calls = 0
         self.prompts: list[str] = []
@@ -36,7 +42,10 @@ class ScriptedCompletion:
     async def __call__(self, prompt: str) -> str:
         self.calls += 1
         self.prompts.append(prompt)
-        return self._responses.pop(0)
+        result = self._responses.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 class TestLLMQualifier:
@@ -97,6 +106,25 @@ class TestLLMQualifier:
             await qualifier.qualify(make_enriched())
         assert completion.calls == 2
 
+    async def test_empty_completion_retried_once(self) -> None:
+        """Empty content is often a one-off provider quirk (seen with
+        OpenRouter): it must consume the retry budget, not fail the lead
+        on the first attempt."""
+        completion = ScriptedCompletion([ValueError("empty completion content"), json.dumps(VALID)])
+        qualifier = LLMQualifier(completion, model="gpt-test")
+        result = await qualifier.qualify(make_enriched())
+        assert result.score == 80
+        assert completion.calls == 2
+
+    async def test_empty_completion_twice_raises(self) -> None:
+        completion = ScriptedCompletion(
+            [ValueError("empty completion content"), ValueError("empty completion content")]
+        )
+        qualifier = LLMQualifier(completion, model="gpt-test")
+        with pytest.raises(QualificationError, match="no usable output"):
+            await qualifier.qualify(make_enriched())
+        assert completion.calls == 2
+
     async def test_schema_violation_raises(self) -> None:
         bad = {**VALID, "score": 150}  # out of 0..100
         completion = ScriptedCompletion([json.dumps(bad), json.dumps(bad)])
@@ -111,6 +139,53 @@ class TestLLMQualifier:
         result = await qualifier.qualify(make_enriched())
         assert result.score == 80
         assert isinstance(result.score, int)
+
+    async def test_overlong_excerpt_is_trimmed_not_fatal(self) -> None:
+        """A 400-char quote used to fail validation after every retry.
+
+        Cosmetic violations are now normalized before validation, so the
+        verdict survives (seen in production: storeleads.app evidence).
+        """
+        long_excerpt = "WooCommerce stores in Poland." * 20  # > 300 chars
+        assert len(long_excerpt) > 300
+        data = {
+            **VALID,
+            "evidence": [{**VALID["evidence"][0], "excerpt": long_excerpt, "claim": long_excerpt}],
+        }
+        completion = ScriptedCompletion([json.dumps(data)])
+        qualifier = LLMQualifier(completion, model="gpt-test")
+        result = await qualifier.qualify(make_enriched())
+        assert len(result.evidence[0].excerpt or "") <= 300
+        assert len(result.evidence[0].claim) <= 300
+        assert completion.calls == 1  # no wasted retry
+
+    async def test_surplus_list_items_are_dropped(self) -> None:
+        data = {
+            **VALID,
+            "reasons": [f"reason {i}" for i in range(12)],
+            "missing_information": [f"unknown {i}" for i in range(12)],
+            "evidence": [
+                {
+                    "claim": f"claim {i}",
+                    "source_url": "https://example.com/",
+                    "excerpt": None,
+                }
+                for i in range(12)
+            ],
+        }
+        completion = ScriptedCompletion([json.dumps(data)])
+        qualifier = LLMQualifier(completion, model="gpt-test")
+        result = await qualifier.qualify(make_enriched())
+        assert len(result.reasons) == 10
+        assert len(result.evidence) == 10
+        assert len(result.missing_information) == 10
+
+    async def test_non_dict_evidence_entries_are_dropped(self) -> None:
+        data = {**VALID, "evidence": ["not a dict", VALID["evidence"][0]]}
+        completion = ScriptedCompletion([json.dumps(data)])
+        qualifier = LLMQualifier(completion, model="gpt-test")
+        result = await qualifier.qualify(make_enriched())
+        assert len(result.evidence) == 1
 
     async def test_qualification_error_mentions_domain(self) -> None:
         completion = ScriptedCompletion(["bad", "bad"])

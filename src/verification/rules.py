@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from urllib.parse import urlsplit
 
-from src.contracts import EnrichedCompany, LeadQualification
+from src.contracts import EnrichedCompany, LeadQualification, Platform
 
 CheckResult = str | None  # None = passed, str = violation message
 Rule = Callable[[EnrichedCompany, LeadQualification], CheckResult]
+
+_KNOWN_STORE_PLATFORMS = (Platform.SHOPIFY, Platform.WOOCOMMERCE)
 
 
 def _normalized(text: str) -> str:
@@ -17,9 +19,15 @@ def _normalized(text: str) -> str:
 
 
 def _url_key(url: str) -> str:
-    """scheme://host/path (query string ignored) for URL comparison."""
+    """``host/path`` comparison key (scheme, www and query ignored).
+
+    ``https://www.example.com/about?a=1`` and ``http://example.com/about``
+    compare equal: a fetched page and its evidence URL may differ in
+    scheme (redirects) or www prefix without being different pages.
+    """
     parts = urlsplit(url)
-    return f"{parts.scheme}://{parts.netloc}{parts.path}".rstrip("/")
+    host = (parts.netloc or "").lower().removeprefix("www.")
+    return f"{host}{parts.path}".rstrip("/")
 
 
 def rule_name_present(company: EnrichedCompany, q: LeadQualification) -> CheckResult:
@@ -43,8 +51,31 @@ def rule_score_range(company: EnrichedCompany, q: LeadQualification) -> CheckRes
     return None
 
 
+def rule_store_signals_present(company: EnrichedCompany, q: LeadQualification) -> CheckResult:
+    """A qualified lead must show signals of an actual online store.
+
+    The qualification layer (LLM or heuristic) may be wrong or be
+    prompt-injected; the enriched data cannot. Known platform markers,
+    e-commerce DOM signals or a detected product catalog must back the
+    "store" claim, otherwise the lead is rejected outright.
+    """
+    if not q.is_qualified:
+        return None
+    has_store = (
+        company.platform in _KNOWN_STORE_PLATFORMS
+        or company.has_ecommerce_signals
+        or (company.estimated_catalog_size or 0) > 0
+    )
+    if not has_store:
+        return (
+            "Qualified but no store signals: no known platform, no e-commerce "
+            "DOM markers and no detected catalog"
+        )
+    return None
+
+
 def rule_evidence_source_fetched(company: EnrichedCompany, q: LeadQualification) -> CheckResult:
-    """Every evidence URL must be a page that was actually downloaded."""
+    """Every evidence URL should be a page that was actually downloaded."""
     fetched = {_url_key(str(url)) for url in company.fetched_urls}
     if not fetched:
         return "No pages were fetched for this candidate"
@@ -86,10 +117,11 @@ HARD_RULES: list[Rule] = [
     rule_name_present,
     rule_evidence_present,
     rule_score_range,
-    rule_evidence_source_fetched,
+    rule_store_signals_present,
 ]
 
 SOFT_RULES: list[Rule] = [
+    rule_evidence_source_fetched,
     rule_low_score_high_confidence,
     rule_too_much_missing_info,
     rule_evidence_excerpt_in_corpus,

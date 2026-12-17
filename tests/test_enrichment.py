@@ -3,6 +3,7 @@ products.json catalog, error handling (respx)."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import ModuleType
 from typing import Any
@@ -16,7 +17,13 @@ from src.enrichment.detectors import (
     detect_ecommerce_signals,
     detect_platform,
 )
-from src.enrichment.parsers import extract_name, extract_text_excerpt
+from src.enrichment.parsers import (
+    extract_name,
+    extract_public_email,
+    extract_text_excerpt,
+    find_about_link,
+    find_contact_link,
+)
 from src.enrichment.service import EnricherImpl
 from src.exceptions import EnrichmentError
 from src.resilience import RetryPolicy
@@ -103,6 +110,66 @@ class TestParsers:
         assert "STYLEJUNK" not in excerpt
         assert "Каталог" not in excerpt  # nav removed
         assert "Доставка по Україні" in excerpt
+
+    def test_find_contact_link_shopify_pages_contact(self, shopify_html: str) -> None:
+        # Shopify stores keep the contact page under /pages/contact
+        assert find_contact_link(shopify_html) == "/pages/contact"
+
+    def test_find_contact_link_polish_kontakt(self) -> None:
+        html = '<html><body><a href="/kontakt">Kontakt</a></body></html>'
+        assert find_contact_link(html) == "/kontakt"
+
+    def test_find_contact_link_ukrainian_cyrillic_path(self) -> None:
+        html = '<html><body><a href="/uk/контакти">Контакти</a></body></html>'
+        assert find_contact_link(html) == "/uk/контакти"
+
+    def test_find_contact_link_ignores_mailto_and_hash(self) -> None:
+        html = (
+            '<html><body><a href="mailto:info@shop.com">mail</a>'
+            '<a href="#kontakt">anchor</a>'
+            '<a href="https://social.example/@shop">social</a></body></html>'
+        )
+        assert find_contact_link(html) is None
+
+    def test_find_contact_link_none(self) -> None:
+        assert find_contact_link("<html><body>no links</body></html>") is None
+
+    def test_find_about_link_shopify_pages_about(self, shopify_html: str) -> None:
+        assert find_about_link(shopify_html) == "/pages/about"
+
+    def test_find_about_link_polish_o_nas(self) -> None:
+        html = '<html><body><a href="/o-nas">O nas</a></body></html>'
+        assert find_about_link(html) == "/o-nas"
+
+    def test_find_about_link_ukrainian_cyrillic_path(self) -> None:
+        html = '<html><body><a href="/uk/про-нас">Про нас</a></body></html>'
+        assert find_about_link(html) == "/uk/про-нас"
+
+    def test_find_about_link_none(self) -> None:
+        assert find_about_link("<html><body>no links</body></html>") is None
+
+    def test_extract_public_email_prefers_generic_address(self) -> None:
+        html = (
+            '<html><body><a href="mailto:vasyl.petriv@shop.com">personal</a>'
+            '<a href="mailto:info@shop.com">info</a></body></html>'
+        )
+        assert extract_public_email(html) == "info@shop.com"
+
+    def test_extract_public_email_strips_query_params(self) -> None:
+        html = '<html><body><a href="mailto:hello@shop.com?subject=Hi">hi</a></body></html>'
+        assert extract_public_email(html) == "hello@shop.com"
+
+    def test_extract_public_email_contact_page_beats_homepage(self) -> None:
+        contact = '<a href="mailto:sales@shop.com">sales</a>'
+        home = '<a href="mailto:random@shop.com">random</a>'
+        assert extract_public_email(contact, home) == "sales@shop.com"
+
+    def test_extract_public_email_invalid_address_ignored(self) -> None:
+        html = '<html><body><a href="mailto:not-an-email">broken</a></body></html>'
+        assert extract_public_email(html) is None
+
+    def test_extract_public_email_none_without_mailto(self) -> None:
+        assert extract_public_email("<html><body>plain text</body></html>") is None
 
 
 class TestEnricher:
@@ -273,6 +340,63 @@ class TestEnricher:
         assert any("contact" in err for err in company.fetch_errors)
 
     @respx.mock
+    async def test_about_page_found_via_homepage_anchor(
+        self, http_client: httpx.AsyncClient, shopify_html: str
+    ) -> None:
+        """About lives under /pages/about on Shopify; the anchor wins over /about."""
+        mock_site(
+            respx,
+            "example.com",
+            {"/": shopify_html, "/pages/about": "<html>our story</html>", "/about": 404},
+        )
+        company = await make_enricher(http_client).enrich(make_candidate())
+        assert "https://example.com/pages/about" in [str(u) for u in company.fetched_urls]
+        assert not any("about" in err for err in company.fetch_errors)
+
+    @respx.mock
+    async def test_contact_page_found_via_homepage_anchor(
+        self, http_client: httpx.AsyncClient, shopify_html: str
+    ) -> None:
+        """Shopify stores keep contacts under /pages/contact; the homepage
+        anchor link is the source of truth, not the well-known paths."""
+        mock_site(
+            respx,
+            "example.com",
+            {"/": shopify_html, "/about": 404, "/pages/contact": "<html>reach us</html>"},
+        )
+        company = await make_enricher(http_client).enrich(make_candidate())
+        assert company.has_contact_page is True
+        assert "https://example.com/pages/contact" in [str(u) for u in company.fetched_urls]
+        assert not any("contact" in err for err in company.fetch_errors)
+
+    @respx.mock
+    async def test_public_email_extracted_from_contact_page(
+        self, http_client: httpx.AsyncClient, shopify_html: str
+    ) -> None:
+        contact_html = (
+            '<html><body><a href="mailto:ceo@shop.com">ceo</a>'
+            '<a href="mailto:info@shop.com">info</a></body></html>'
+        )
+        mock_site(
+            respx,
+            "example.com",
+            {"/": shopify_html, "/about": 404, "/pages/contact": contact_html},
+        )
+        company = await make_enricher(http_client).enrich(make_candidate())
+        # the generic role address beats the personal one
+        assert company.contact_email == "info@shop.com"
+
+    @respx.mock
+    async def test_public_email_from_homepage_without_contact_page(
+        self, http_client: httpx.AsyncClient
+    ) -> None:
+        """custom.html publishes mailto:info@example.com on the homepage."""
+        mock_site(respx, "example.com", {"/": read_fixture("custom.html")})
+        company = await make_enricher(http_client).enrich(make_candidate())
+        assert company.has_contact_page is False
+        assert company.contact_email == "info@example.com"
+
+    @respx.mock
     async def test_transient_500_retried(
         self, http_client: httpx.AsyncClient, shopify_html: str
     ) -> None:
@@ -338,6 +462,26 @@ class TestRobotsCompliance:
         assert any("robots" in err for err in company.fetch_errors)
 
     @respx.mock
+    async def test_robots_fetch_shared_for_same_origin(
+        self, http_client: httpx.AsyncClient, shopify_html: str
+    ) -> None:
+        """Concurrent allows() for one origin share a single robots.txt task."""
+        robots_route = respx.get("https://example.com/robots.txt").mock(
+            return_value=httpx.Response(200, text=ROBOTS_ALLOW_ALL)
+        )
+        mock_site(
+            respx,
+            "example.com",
+            {"/": shopify_html, "/about": 404, "/contact": "<html>ok</html>"},
+        )
+        from src.enrichment.robots import RobotGuard
+
+        robots = RobotGuard(http_client)
+        enricher = make_enricher(http_client, robots=robots)
+        await asyncio.gather(enricher.enrich(make_candidate()), enricher.enrich(make_candidate()))
+        assert robots_route.call_count == 1  # one task shared per origin
+
+    @respx.mock
     async def test_robots_server_error_allows(
         self, http_client: httpx.AsyncClient, shopify_html: str
     ) -> None:
@@ -388,3 +532,62 @@ class TestResponseSizeCap:
         # the visible text is capped, not the whole 50k page
         assert len(company.raw_text_excerpt) <= 1000
         assert "A" * 100 in company.raw_text_excerpt
+
+
+class TestRobustness:
+    @respx.mock
+    async def test_unknown_charset_falls_back_to_utf8(
+        self, http_client: httpx.AsyncClient, shopify_html: str
+    ) -> None:
+        """A declared-but-nonexistent codec must not crash the candidate."""
+        route = respx.get("https://example.com/").mock(
+            return_value=httpx.Response(
+                200,
+                headers={"content-type": "text/html; charset=not-a-codec"},
+                content=shopify_html.encode("utf-8"),
+            )
+        )
+        mock_site(respx, "example.com", {"/about": 404, "/contact": 404})
+        company = await make_enricher(http_client).enrich(make_candidate())
+        assert route.called
+        assert company.platform is Platform.SHOPIFY  # body decoded via fallback
+
+    @respx.mock
+    async def test_invalid_url_becomes_enrichment_error(
+        self, http_client: httpx.AsyncClient
+    ) -> None:
+        """httpx.InvalidURL is not an HTTPError — still a per-candidate error."""
+        route = respx.get("https://example.com/")
+        route.mock(side_effect=httpx.InvalidURL("bad redirect target"))
+        mock_site(respx, "example.com", {"/about": 404, "/contact": 404})
+        with pytest.raises(EnrichmentError, match="InvalidURL"):
+            await make_enricher(http_client).enrich(make_candidate())
+
+    @respx.mock
+    async def test_truncated_products_json_counts_handles(
+        self, http_client: httpx.AsyncClient
+    ) -> None:
+        """A catalog larger than the byte cap yields a handle-based lower bound."""
+        small_shopify = (
+            '<html><head><script src="https://cdn.shopify.com/s/x.js"></script>'
+            "</head><body>store</body></html>"
+        )
+        products = {
+            "products": [{"id": i, "handle": f"product-{i}", "title": "x" * 40} for i in range(200)]
+        }
+        payload = json.dumps(products)
+        assert len(payload) > 2000  # will be cut by the byte cap
+        mock_site(
+            respx,
+            "example.com",
+            {
+                "/": small_shopify,
+                "/about": 404,
+                "/contact": 404,
+                "/products.json?limit=250": payload,
+            },
+        )
+        company = await make_enricher(http_client, max_bytes=2000).enrich(make_candidate())
+        assert company.estimated_catalog_size is not None
+        assert 1 <= company.estimated_catalog_size < 200  # lower bound from handles
+        assert company.catalog_size_source is CatalogSizeSource.SHOPIFY_PRODUCTS_JSON

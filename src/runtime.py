@@ -43,6 +43,9 @@ class LeadFlowRuntime:
         self.llm_client = openai.AsyncOpenAI(
             api_key=settings.openrouter_api_key or "not-set",
             base_url=settings.openrouter_base_url,
+            # OpenRouter is OpenAI-compatible  : same SDK, swapped
+            # base_url. SDK retries are disabled because backoff+jitter is
+            # owned centrally by src/resilience.py.
             max_retries=0,
             default_headers=_openrouter_headers(settings),
         )

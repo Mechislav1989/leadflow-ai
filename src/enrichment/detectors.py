@@ -26,27 +26,35 @@ CHAT_MARKERS = (
     "zendesk",
 )
 _PRODUCT_LINK_SELECTORS = 'a[href*="/products/"], a[href*="/product/"]'
-# A site only counts as an e-commerce "custom" store when at least one
-# of these markers is present; otherwise it is treated like a blog /
-# landing page (see ADR-003).
-ECOMMERCE_MARKERS = (
-    "cart",
-    "checkout",
+# DOM selectors proving the page actually sells something: a cart or
+# checkout form/link, or an add-to-cart button. Text-level markers
+# (uk/pl/en) are checked against the VISIBLE text, not the raw HTML, so
+# a "buy" string inside a random class name no longer fakes a store.
+_ECOM_DOM_SELECTORS = (
+    "form[action*='cart']",
+    "form[action*='checkout']",
+    "a[href*='/cart']",
+    "a[href*='/checkout']",
+    "a[href*='/product']",
+    "button[class*='add-to-cart']",
+    "a[class*='add-to-cart']",
+    "form[class*='add-to-cart']",
+)
+_ECOM_TEXT_MARKERS = (
     "add to cart",
     "add-to-cart",
     "buy now",
     "shop now",
     "do koszyka",
     "kup teraz",
-    "sklep",
-    "/product",
-    "/shop",
-    "купити",
-    "кошик",
     "замовити",
-    "замовлення",
     "додати в кошик",
+    "купити",
 )
+#: JSON-LD structured data: a Product / Offer / AggregateOffer node is
+#: the strongest machine-readable proof of an online store. Whitespace
+#: is stripped before matching, so compact and pretty JSON both work.
+_JSONLD_STORE_TYPES = ('"@type":"product"', '"@type":"offer"', '"@type":"aggregateoffer"')
 
 
 def detect_platform(html: str) -> Platform:
@@ -70,11 +78,22 @@ def detect_chat_widget(html: str) -> bool:
 def detect_ecommerce_signals(html: str) -> bool:
     """True if the page shows signs of actually selling online.
 
-    Distinguishes custom stores from blogs / landing pages: a cart,
-    checkout, buy-now wording or product links (uk/pl/en).
+    DOM-based  : cart/checkout forms and links, add-to-cart
+    controls, product JSON-LD structured data, or commerce wording in
+    the VISIBLE page text (uk/pl/en). Distinguishes custom stores from
+    blogs / landing pages without matching random substrings in the
+    raw HTML source.
     """
-    lowered = html.lower()
-    return any(marker in lowered for marker in ECOMMERCE_MARKERS)
+    soup = BeautifulSoup(html, "html.parser")
+    for selector in _ECOM_DOM_SELECTORS:
+        if soup.select(selector):
+            return True
+    for script in soup.select('script[type="application/ld+json"]'):
+        content = "".join(script.get_text().split()).lower()
+        if any(marker in content for marker in _JSONLD_STORE_TYPES):
+            return True
+    text = " ".join(soup.get_text(" ").split()).lower()
+    return any(marker in text for marker in _ECOM_TEXT_MARKERS)
 
 
 def estimate_catalog_size(soup: BeautifulSoup) -> int | None:

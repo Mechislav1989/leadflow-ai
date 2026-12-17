@@ -9,6 +9,7 @@ from src.api.main import create_app
 from src.config import Settings
 from src.exceptions import PipelineBusyError
 from src.pipeline.orchestrator import RunResult
+from src.pipeline.report import LeadOutcome
 from starlette.testclient import TestClient
 
 from tests.conftest import FakeRepo, make_verified_lead
@@ -48,6 +49,17 @@ def _run_result() -> RunResult:
         enriched=3,
         qualified=1,
         pushed=1,
+        report_path="data/reports/abc123.json",
+        outcomes=[
+            LeadOutcome(
+                domain="shop.example",
+                platform="shopify",
+                score=80,
+                status="passed",
+                qualified=True,
+                crm_record_id="rec-1",
+            )
+        ],
     )
 
 
@@ -67,6 +79,17 @@ class TestEndpoints:
         assert body["run_id"] == "abc123"
         assert body["candidates"] == 3
         assert orchestrator.calls == [{"limit": 5, "dry_run": False}]
+
+    def test_run_pipeline_returns_outcomes_and_report_path(self) -> None:
+        """The run response carries per-lead outcomes + the report file
+        path, so n8n / callers can show 'where the result is' (ADR-010)."""
+        orchestrator = FakeOrchestrator(_run_result())
+        client = _make_client(orchestrator, FakeRepo())
+        body = client.post("/pipeline/run", json={"limit": 5}).json()
+        assert body["report_path"] == "data/reports/abc123.json"
+        assert body["outcomes"][0]["domain"] == "shop.example"
+        assert body["outcomes"][0]["crm_record_id"] == "rec-1"
+        assert body["outcomes"][0]["qualified"] is True
 
     def test_run_pipeline_validates_limit(self) -> None:
         orchestrator = FakeOrchestrator(_run_result())

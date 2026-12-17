@@ -6,6 +6,7 @@ import json
 from functools import lru_cache
 from typing import Annotated, Literal
 
+from apscheduler.triggers.cron import CronTrigger
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
@@ -15,11 +16,12 @@ from src.resilience import RetryPolicy
 # Kept in code so a fresh clone finds leads with zero manual input;
 # override with DISCOVERY_SEARCH_QUERIES (JSON list or 'q1|q2' string).
 DEFAULT_SEARCH_QUERIES: list[str] = [
-    "shopify store Україна купити",
-    "інтернет магазин Shopify Україна",
-    "sklep internetowy WooCommerce Polska",
-    "woocommerce store Poland online",
-    "shopify store Poland buy online",
+    "косметика інтернет магазин Україна",
+    "одяг жіночий інтернет магазин купити",
+    "краватка подарунок купити Україна",
+    "biżuteria sklep internetowy",
+    "kurtka zimowa sklep online",
+    "meble sypialnia sklep internetowy"
 ]
 
 
@@ -34,11 +36,21 @@ class Settings(BaseSettings):
 
     # --- discovery ---
     discovery_search: bool = True
+    # Search backend: duckduckgo works from residential IPs but is often
+    # captcha'd/blocked from server IPs; serper.dev is a real Google API
+    # with a free tier (needs SERPER_API_KEY).
+    discovery_search_provider: Literal["duckduckgo", "serper"] = "duckduckgo"
+    serper_api_key: str = ""
+    serper_base_url: str = "https://google.serper.dev"
     # NoDecode: the env source must NOT json-decode this field — the
     # validator below accepts both a JSON array and a 'q1|q2' string.
     discovery_search_queries: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: list(DEFAULT_SEARCH_QUERIES)
     )
+    # Domains with a negative outcome (rejected / not qualified /
+    # unreachable) are skipped for this many days before being retried
+    # — they stop occupying every daily run.
+    discovery_cooldown_days: int = Field(default=7, ge=0, le=90)
 
     @field_validator("discovery_search_queries", mode="before")
     @classmethod
@@ -54,7 +66,7 @@ class Settings(BaseSettings):
             return [query.strip() for query in text.split("|") if query.strip()]
         return v
 
-    # --- LLM (OpenRouter; ADR-002, ADR-008) ---
+    # --- LLM (OpenRouter;) ---
     # openrouter = real LLM scoring via OpenRouter; heuristic = offline demo.
     # OpenRouter is OpenAI-compatible, so the openai SDK is used as the
     # transport with a swapped base_url.
@@ -80,7 +92,7 @@ class Settings(BaseSettings):
     http_timeout_seconds: float = Field(default=15.0, gt=0)
     enrich_concurrency: int = Field(default=3, ge=1, le=10)
     enrich_max_bytes: int = Field(default=2_000_000, ge=1024)
-    # Shared retry policy: exponential backoff + full jitter (ADR-008).
+    # Shared retry policy: exponential backoff + full jitter.
     # Applies to page fetches, DuckDuckGo search and OpenRouter LLM calls.
     http_retry_attempts: int = Field(default=3, ge=1, le=5)
     http_retry_initial_wait: float = Field(default=1.0, ge=0)
@@ -97,6 +109,35 @@ class Settings(BaseSettings):
     # --- misc ---
     log_level: str = "INFO"
 
+    # --- run artifacts / notifications ---
+    # Every run writes a JSON report to <reports_dir>/<run_id>.json.
+    reports_dir: str = "data/reports"
+    # Optional Slack Incoming Webhook: the app itself posts a run
+    # summary (for runs NOT triggered through n8n — the n8n workflow
+    # formats its own message; enable only one side).
+    slack_webhook_url: str = ""
+
+    @field_validator("pipeline_cron")
+    @classmethod
+    def _validate_pipeline_cron(cls, v: str) -> str:
+        """Fail fast with a clear message instead of a cryptic APScheduler one.
+
+        Without this check a misconfigured PIPELINE_CRON (e.g. '0 */3' —
+        two fields) surfaces as 'Wrong number of fields; got 2, expected 5'
+        deep inside the app lifespan; here it names the env var and the
+        expected format at startup.
+        """
+        try:
+            CronTrigger.from_crontab(v, timezone="UTC")
+        except ValueError as e:
+            raise ValueError(
+                "PIPELINE_CRON must be a valid 5-field crontab "
+                "'minute hour day-of-month month day-of-week' in UTC. "
+                f"Got: {v!r} ({e}). Examples: '0 6 * * *' — daily at 06:00 UTC, "
+                "'0 */3 * * *' — every 3 hours, '30 9 * * 1-5' — weekdays at 09:30 UTC."
+            ) from e
+        return v
+
     @property
     def airtable_enabled(self) -> bool:
         """Airtable is used only when both key and base id are set."""
@@ -104,7 +145,7 @@ class Settings(BaseSettings):
 
     @property
     def retry_policy(self) -> RetryPolicy:
-        """The shared backoff+jitter policy (see src/resilience.py, ADR-008)."""
+        """The shared backoff+jitter policy (see src/resilience.py)."""
         return RetryPolicy(
             attempts=self.http_retry_attempts,
             initial_wait=self.http_retry_initial_wait,
